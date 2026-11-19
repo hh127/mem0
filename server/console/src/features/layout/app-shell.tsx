@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
+  Bug,
   Gauge,
   KeyRound,
   Library,
@@ -44,6 +45,8 @@ const ADMIN_NAV: NavItem[] = [
   { to: "/users", label: "用户", icon: UserCog },
   { to: "/configuration", label: "配置", icon: Wrench },
 ];
+
+const DEBUG_NAV: NavItem[] = [{ to: "/debug", label: "调试", icon: Bug }];
 
 function NavSection({ title, items }: { title: string; items: NavItem[] }) {
   return (
@@ -102,6 +105,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
       <div className="flex-1 space-y-5">
         <NavSection title="记忆" items={MEMORY_NAV} />
         {isAdmin ? <NavSection title="管理" items={ADMIN_NAV} /> : null}
+        <NavSection title="调试" items={DEBUG_NAV} />
       </div>
 
       <div className="space-y-2 border-t border-line pt-3">

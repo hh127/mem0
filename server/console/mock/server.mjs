@@ -46,6 +46,12 @@ const daysAgo = (days) =>
   new Date(Date.now() - days * 86_400_000).toISOString();
 const uid = () => randomUUID();
 
+const DEBUG_EXPORT_NOTES =
+  "debug_source 是写入这条记忆时收到的原始对话；llm_calls 是同一 request_id 的模型调用往返；memory 是 LLM 抽取后的结果。比对 memory 与 debug_source.messages，可判断抽取是否遗漏、改写或臆造。没有 debug_source 的记忆说明写入时未开启该调试开关。";
+
+const DEBUG_TRACE_NOTES =
+  "source_messages 是这次写入收到的原始对话；llm_calls 是同一 request_id 发生的全部模型调用（自动抽取时通常是「抽取」+「分类」两次）；memories 是最终落库的记忆。对照三者可以看出哪句话被抽成了哪条记忆、有没有遗漏或臆造。";
+
 function send(res, status, body, headers = {}) {
   const payload = body === undefined ? "" : JSON.stringify(body);
   res.writeHead(status, {
@@ -424,6 +430,22 @@ function seedMemories() {
       });
     });
   }
+  if (!EMPTY) {
+    // 调试演示：前 3 条记忆带上原始消息快照，供 /debug/export 展示。
+    rows.slice(0, 3).forEach((row, index) => {
+      const requestId = `req-seed-${index + 1}`;
+      row.metadata.debug_source = {
+        captured_at: row.created_at,
+        message_count: 2,
+        truncated: false,
+        request_id: requestId,
+        messages: [
+          { role: "user", content: row.memory },
+          { role: "assistant", content: "好的，已经记住了。" },
+        ],
+      };
+    });
+  }
   return rows;
 }
 
@@ -535,7 +557,42 @@ const DB = {
   },
   decayEnabled: true,
   defaultExpiryDays: 30,
+  debugSourceMessagesEnabled: false,
+  debugLlmCallsEnabled: false,
+  debugLlmCalls: [],
 };
+
+if (!EMPTY) {
+  // 与前三条例子的 debug_source.request_id 对应，各补 1-2 条 LLM 调用记录。
+  DB.debugLlmCalls = DB.memories.slice(0, 3).flatMap((row, index) => {
+    const debug = row.metadata && row.metadata.debug_source;
+    if (!debug || !debug.request_id) return [];
+    const messages = Array.isArray(debug.messages) ? debug.messages : [];
+    const base = {
+      request_id: debug.request_id,
+      user_id: row.user_id,
+      created_at: row.created_at,
+      model_name: "gpt-4o-mini",
+      message_count: messages.length,
+      truncated: false,
+      messages,
+      response: `已从原文抽取记忆：${row.memory}`,
+    };
+    const calls = [{ ...base, id: uid(), operation: "add" }];
+    if (index === 0) {
+      calls.push({
+        ...base,
+        id: uid(),
+        operation: "add",
+        created_at: new Date(new Date(row.created_at).getTime() + 1000).toISOString(),
+        messages: [{ role: "system", content: "为这条记忆选择分类。" }, ...messages],
+        message_count: messages.length + 1,
+        response: (row.categories && row.categories[0]) || "",
+      });
+    }
+    return calls;
+  });
+}
 
 function catalogPayload() {
   const entries = DB.config.custom_categories || [];
@@ -1290,6 +1347,236 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req);
       DB.defaultExpiryDays = body.days ?? null;
       return send(res, 200, { days: DB.defaultExpiryDays });
+    }
+
+    // ---- debug
+    if (pathname === "/debug/source-messages" && method === "GET") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      return send(res, 200, { enabled: DB.debugSourceMessagesEnabled });
+    }
+    if (pathname === "/debug/source-messages" && method === "POST") {
+      const admin = requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJson(req);
+      DB.debugSourceMessagesEnabled = Boolean(body.enabled);
+      return send(res, 200, { enabled: DB.debugSourceMessagesEnabled });
+    }
+    if (pathname === "/debug/llm-calls" && method === "GET") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      const scope = scopeOf(user);
+      const requestId = url.searchParams.get("request_id");
+      const operation = url.searchParams.get("operation");
+      const limit = Math.min(
+        200,
+        Math.max(1, Number(url.searchParams.get("limit") || 20)),
+      );
+      let rows = DB.debugLlmCalls;
+      // 非管理员只能看到自己 scope 的调用记录，避免读到他人的对话原文。
+      if (scope) rows = rows.filter((row) => row.user_id === scope);
+      if (requestId) rows = rows.filter((row) => row.request_id === requestId);
+      if (operation) rows = rows.filter((row) => row.operation === operation);
+      const results = rows
+        .slice()
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .slice(0, limit)
+        .map((row) => ({
+          id: row.id,
+          created_at: row.created_at,
+          request_id: row.request_id,
+          user_id: row.user_id,
+          operation: row.operation,
+          model_name: row.model_name,
+          message_count: row.message_count,
+          prompt_chars: row.prompt_chars ?? 0,
+          response_chars: row.response_chars ?? 0,
+          truncated: row.truncated === true,
+          messages: Array.isArray(row.messages) ? row.messages : [],
+          response: row.response ?? "",
+        }));
+      return send(res, 200, {
+        enabled: DB.debugLlmCallsEnabled,
+        count: results.length,
+        results,
+      });
+    }
+    if (pathname === "/debug/llm-calls" && method === "POST") {
+      const admin = requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJson(req);
+      DB.debugLlmCallsEnabled = Boolean(body.enabled);
+      return send(res, 200, { enabled: DB.debugLlmCallsEnabled });
+    }
+    if (pathname === "/debug/llm-calls" && method === "DELETE") {
+      const admin = requireAdmin(req, res);
+      if (!admin) return;
+      const deleted = DB.debugLlmCalls.length;
+      DB.debugLlmCalls = [];
+      return send(res, 200, { deleted });
+    }
+    if (pathname === "/debug/export" && method === "GET") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      const scope = scopeOf(user);
+      let userId = url.searchParams.get("user_id");
+      const agentId = url.searchParams.get("agent_id");
+      const runId = url.searchParams.get("run_id");
+      const topK = Math.min(
+        1000,
+        Math.max(1, Number(url.searchParams.get("top_k") || 1000)),
+      );
+      const includeCalls = !["false", "0", "no", "off"].includes(
+        String(url.searchParams.get("include_llm_calls") ?? "true").toLowerCase(),
+      );
+      if (scope) {
+        if (userId && userId !== scope) {
+          return bad(res, 403, "You can only access memories in your own scope.");
+        }
+        userId = scope;
+      }
+      const active = Boolean(userId || agentId || runId);
+      let rows = active
+        ? DB.memories.filter(
+            (row) =>
+              (!userId || row.user_id === userId) &&
+              (!agentId || row.agent_id === agentId) &&
+              (!runId || row.run_id === runId),
+          )
+        : DB.memories;
+      rows = rows
+        .slice()
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .slice(0, topK);
+      const memories = rows.map((row) => {
+        const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+        const debugSource =
+          metadata.debug_source && typeof metadata.debug_source === "object"
+            ? metadata.debug_source
+            : null;
+        const requestId = debugSource ? debugSource.request_id ?? null : null;
+        const cleanMetadata = { ...metadata };
+        delete cleanMetadata.debug_source;
+        const calls =
+          includeCalls && requestId
+            ? DB.debugLlmCalls
+                .filter(
+                  (call) =>
+                    call.request_id === requestId &&
+                    (!scope || call.user_id === scope),
+                )
+                .slice()
+                .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+                .map((call) => ({
+                  request_id: call.request_id,
+                  created_at: call.created_at,
+                  operation: call.operation,
+                  model_name: call.model_name,
+                  message_count: call.message_count,
+                  truncated: call.truncated === true,
+                  messages: Array.isArray(call.messages) ? call.messages : [],
+                  response: call.response ?? "",
+                }))
+            : [];
+        return {
+          id: row.id,
+          memory: row.memory,
+          user_id: row.user_id,
+          agent_id: row.agent_id,
+          run_id: row.run_id,
+          categories: row.categories ?? [],
+          hash: row.hash,
+          created_at: row.created_at,
+          updated_at: row.updated_at,
+          expiration_date: row.expiration_date,
+          debug_source: debugSource,
+          llm_calls: calls,
+          metadata: cleanMetadata,
+        };
+      });
+      return send(res, 200, {
+        exported_at: now(),
+        source: "mem0-console",
+        notes: DEBUG_EXPORT_NOTES,
+        filters: { user_id: userId, agent_id: agentId, run_id: runId },
+        counts: {
+          memories: memories.length,
+          memories_with_snapshot: memories.filter((row) => row.debug_source !== null)
+            .length,
+          llm_calls: memories.reduce((sum, row) => sum + row.llm_calls.length, 0),
+        },
+        memories,
+      });
+    }
+
+    if (pathname === "/debug/trace" && method === "GET") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      const scope = scopeOf(user);
+      const requestId = url.searchParams.get("request_id");
+      if (!requestId) return bad(res, 422, "request_id is required");
+      let calls = DB.debugLlmCalls.filter((call) => call.request_id === requestId);
+      // 非管理员只能追踪自己 scope 的调用记录，否则按“查不到”处理。
+      if (scope) calls = calls.filter((call) => call.user_id === scope);
+      calls = calls
+        .slice()
+        .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+      if (calls.length === 0) {
+        return send(res, 200, {
+          request_id: requestId,
+          found: false,
+          user_id: null,
+          captured_at: null,
+          source_messages: null,
+          counts: { llm_calls: 0, memories: 0 },
+          llm_calls: [],
+          memories: [],
+          notes: DEBUG_TRACE_NOTES,
+        });
+      }
+      const matchedMemories = DB.memories.filter((row) => {
+        const debug = row.metadata && row.metadata.debug_source;
+        return debug && debug.request_id === requestId;
+      });
+      const firstDebug =
+        matchedMemories[0] && matchedMemories[0].metadata
+          ? matchedMemories[0].metadata.debug_source ?? null
+          : null;
+      const llmCalls = calls.map((call) => ({
+        created_at: call.created_at,
+        operation: call.operation,
+        model_name: call.model_name,
+        message_count: call.message_count,
+        prompt_chars: call.prompt_chars ?? 0,
+        response_chars: call.response_chars ?? 0,
+        truncated: call.truncated === true,
+        messages: Array.isArray(call.messages) ? call.messages : [],
+        response: call.response ?? "",
+      }));
+      return send(res, 200, {
+        request_id: requestId,
+        found: true,
+        user_id: calls[0]?.user_id ?? null,
+        captured_at: firstDebug?.captured_at ?? null,
+        source_messages: Array.isArray(firstDebug?.messages)
+          ? firstDebug.messages
+          : null,
+        counts: {
+          llm_calls: llmCalls.length,
+          memories: matchedMemories.length,
+        },
+        llm_calls: llmCalls,
+        memories: matchedMemories.map((row) => ({
+          id: row.id,
+          memory: row.memory,
+          categories: row.categories ?? [],
+          hash: row.hash,
+          created_at: row.created_at,
+          updated_at: row.updated_at,
+          event: "ADD",
+        })),
+        notes: DEBUG_TRACE_NOTES,
+      });
     }
 
     // ---- categories

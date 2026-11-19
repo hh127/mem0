@@ -21,6 +21,7 @@ Tailwind CSS v4 + TanStack Query。
 | 分类 | 浏览目录、启用/停用、编辑描述与判定规则、分类器试运行 |
 | 请求日志 | API 审计（方法/路径/状态/耗时/认证方式） |
 | 用量 | LLM/嵌入/重排的 token 统计（按天/月/用户/操作/模型，含缓存命中） |
+| 调试 | 两个调试开关（原始消息快照 / LLM 调用记录，默认关闭）、最近调用列表、按 request_id 追踪写入过程（原始对话 → LLM 调用 → 落库记忆）、导出 JSON |
 | 实体 | user/agent/run 及其记忆数，级联删除 |
 | API 密钥 | 创建（一次性展示完整 key）、吊销 |
 | 配置 | LLM/嵌入/重排/向量库覆盖、真实连通性测试、decay 开关、默认到期日、自定义指令 |
@@ -30,6 +31,7 @@ Tailwind CSS v4 + TanStack Query。
 权限模型：管理员可见全部管理页与全部记忆；普通用户（`role=user`）只能看到
 `memory_scope` 对应 `user_id` 的记忆，服务端强制生效（见 `server/main.py` 与
 `server/routers/users.py`）。
+「调试」页对普通用户同样可见，但服务端按 `memory_scope` 限制，普通用户只能看到自己范围内的记录。
 
 ## 本地开发（不需要 Docker）
 

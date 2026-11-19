@@ -24,6 +24,7 @@ import { ApiKeysPage } from "@/features/api-keys/api-keys-page";
 import { ConfigurationPage } from "@/features/configuration/configuration-page";
 import { UsersPage } from "@/features/users/users-page";
 import { SettingsPage } from "@/features/settings/settings-page";
+import { DebugPage } from "@/features/debug/debug-page";
 import { AdminOnly } from "@/features/auth/admin-only";
 
 function admin(element: ReactNode) {
@@ -103,6 +104,7 @@ const router = createBrowserRouter([
               { path: "/configuration", element: admin(<ConfigurationPage />) },
               { path: "/users", element: admin(<UsersPage />) },
               { path: "/settings", element: <SettingsPage /> },
+              { path: "/debug", element: <DebugPage /> },
               { path: "*", element: <NotFoundRoute /> },
             ],
           },
