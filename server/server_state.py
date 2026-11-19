@@ -175,6 +175,71 @@ def restore_default_expiry_setting() -> None:
     _default_expiry_days = value if value > 0 else None
 
 
+# --- 原始消息快照（调试开关）--------------------------------------------------
+# 调试排查用：开启后 REST 层把本轮请求的原始 messages 快照随每条抽取出的记忆写进
+# metadata，方便回看记忆是从哪段原文抽出来的。库本身不读这个值，所以只需模块级缓存
+# 加 Settings 行（与 default_expiry 同样的三件套），重启后由 restore_... 恢复。
+# 默认关闭，关闭时行为与没有这个功能完全一致。
+
+DEBUG_SOURCE_MESSAGES_SETTING_KEY = "debug_source_messages_enabled"
+_debug_source_messages_enabled: bool = False
+
+
+def get_debug_source_messages_enabled() -> bool:
+    """原始消息调试快照是否开启（默认关闭）。"""
+    return _debug_source_messages_enabled
+
+
+def set_debug_source_messages_enabled(enabled: bool) -> bool:
+    """更新模块级缓存并持久化；返回规范化后的开关值。"""
+    global _debug_source_messages_enabled
+    normalized = bool(enabled)
+    _debug_source_messages_enabled = normalized
+    _save_setting(DEBUG_SOURCE_MESSAGES_SETTING_KEY, "true" if normalized else "false")
+    return normalized
+
+
+def restore_debug_source_messages_setting() -> None:
+    """启动时重新应用持久化的调试开关；行不存在则保持关闭。"""
+    global _debug_source_messages_enabled
+    raw = _load_setting(DEBUG_SOURCE_MESSAGES_SETTING_KEY)
+    if raw is None:
+        return
+    _debug_source_messages_enabled = raw.strip().lower() in _TRUTHY
+
+
+# --- LLM 调用调试记录（调试开关）----------------------------------------------
+# 调试排查用：开启后把每次 LLM chat 调用的 prompt 与原始返回写进独立的
+# debug_llm_calls 表（不进记忆 payload）。与 debug_source_messages 一样是模块级缓存
+# 加 Settings 行，重启后由 restore_... 恢复。默认关闭，关闭时行为与没有这个功能一致。
+
+DEBUG_LLM_CALLS_SETTING_KEY = "debug_llm_calls_enabled"
+_debug_llm_calls_enabled: bool = False
+
+
+def get_debug_llm_calls_enabled() -> bool:
+    """LLM 调用调试记录是否开启（默认关闭）。"""
+    return _debug_llm_calls_enabled
+
+
+def set_debug_llm_calls_enabled(enabled: bool) -> bool:
+    """更新模块级缓存并持久化；返回规范化后的开关值。"""
+    global _debug_llm_calls_enabled
+    normalized = bool(enabled)
+    _debug_llm_calls_enabled = normalized
+    _save_setting(DEBUG_LLM_CALLS_SETTING_KEY, "true" if normalized else "false")
+    return normalized
+
+
+def restore_debug_llm_calls_setting() -> None:
+    """启动时重新应用持久化的调试开关；行不存在则保持关闭。"""
+    global _debug_llm_calls_enabled
+    raw = _load_setting(DEBUG_LLM_CALLS_SETTING_KEY)
+    if raw is None:
+        return
+    _debug_llm_calls_enabled = raw.strip().lower() in _TRUTHY
+
+
 def _merge_config(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     merged = deepcopy(base)
 
@@ -210,6 +275,8 @@ def initialize_state(default_config: Dict[str, Any]) -> None:
     global _current_config, _memory_instance
     restore_decay_setting()
     restore_default_expiry_setting()
+    restore_debug_source_messages_setting()
+    restore_debug_llm_calls_setting()
     with _state_lock:
         _current_config = deepcopy(default_config)
         overrides = _load_overrides()

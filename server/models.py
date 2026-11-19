@@ -107,3 +107,29 @@ class TokenUsage(Base):
     user_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+
+class DebugLlmCall(Base):
+    """调试用：一次 LLM chat 调用的 prompt 与原始返回。
+
+    只在 /debug/llm-calls 开关打开时写入，与 token_usage 并列但相互独立；
+    开关关闭时这张表不增长。用于排查「记忆抽取为什么不对」。
+    """
+
+    __tablename__ = "debug_llm_calls"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_new_uuid)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    operation: Mapped[str] = mapped_column(String(32), default="", index=True)
+    model_name: Mapped[str] = mapped_column(String(128), default="")
+    message_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 截断前的原始字符数，便于判断是不是被截断过
+    prompt_chars: Mapped[int] = mapped_column(Integer, default=0)
+    response_chars: Mapped[int] = mapped_column(Integer, default=0)
+    truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # OpenAI messages 数组的 JSON（含 system 与 user）；raw_response 是模型返回的文本
+    messages_json: Mapped[str] = mapped_column(Text, default="")
+    raw_response: Mapped[str] = mapped_column(Text, default="")

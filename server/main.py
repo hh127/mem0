@@ -12,7 +12,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import telemetry
@@ -26,6 +26,7 @@ from auth import (
     verify_auth,
 )
 from db import SessionLocal
+from debug_capture import DEBUG_SOURCE_KEY, capture_source_messages, strip_debug_source
 from errors import (
     UpstreamError,
     install_request_id_logging,
@@ -37,7 +38,7 @@ from errors import (
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
-from models import RequestLog, User
+from models import DebugLlmCall, RequestLog, User
 from pydantic import BaseModel, Field
 from rate_limit import limiter
 from review import (
@@ -56,10 +57,14 @@ from routers import users as users_router
 from schemas import MessageResponse
 from server_state import (
     get_current_config,
+    get_debug_llm_calls_enabled,
+    get_debug_source_messages_enabled,
     get_decay_enabled,
     get_default_expiry_days,
     get_memory_instance,
     initialize_state,
+    set_debug_llm_calls_enabled,
+    set_debug_source_messages_enabled,
     set_decay_enabled,
     set_default_expiry_days,
     set_session_factory,
@@ -67,10 +72,11 @@ from server_state import (
 )
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from mem0.exceptions import ValidationError as Mem0ValidationError
 from usage_hooks import (
+    current_usage_context,
     install_usage_hooks,
     reset_usage_context,
     resume_usage_recording,
@@ -98,6 +104,7 @@ SKIPPED_REQUEST_LOG_PREFIXES = ("/requests",)
 
 BUNDLED_LLM_PROVIDERS = ("openai", "opencode", "anthropic", "gemini")
 BUNDLED_EMBEDDER_PROVIDERS = ("openai", "gemini")
+ALL_MEMORIES_LIMIT = 1000
 
 
 def _warn_if_unconfigured() -> None:
@@ -567,6 +574,393 @@ def set_decay(body: DecayConfig, _auth=Depends(require_admin)):
     return {"enabled": set_decay_enabled(bool(body.enabled))}
 
 
+class DebugSourceMessagesConfig(BaseModel):
+    enabled: bool = Field(..., description="Turn the raw-message debug snapshot on or off.")
+
+
+@app.get("/debug/source-messages", summary="Get the raw-message debug snapshot state")
+def get_debug_source_messages(_auth=Depends(verify_auth)):
+    """原始消息调试快照是否开启（默认关闭）。
+
+    开启后，新写入的记忆会把本轮请求的原始 messages 快照随每条抽取出的记忆一起写进
+    metadata；只对自动抽取（infer 不为 false）生效。仅供调试排查，会增大 payload。
+    """
+    return {"enabled": get_debug_source_messages_enabled()}
+
+
+@app.post("/debug/source-messages", summary="Enable or disable the raw-message debug snapshot")
+def set_debug_source_messages(body: DebugSourceMessagesConfig, _auth=Depends(require_admin)):
+    """打开或关闭原始消息调试快照（管理员）。
+
+    默认关闭；开启后新写入的记忆会带上原始 messages 快照，只对自动抽取（infer 不为
+    false）生效。仅供调试排查，会增大 payload。
+    """
+    return {"enabled": set_debug_source_messages_enabled(bool(body.enabled))}
+
+
+class DebugLlmCallsConfig(BaseModel):
+    enabled: bool = Field(..., description="Turn the LLM-call debug capture on or off.")
+
+
+def _debug_llm_call_payload(row: DebugLlmCall) -> Dict[str, Any]:
+    """把一条 DebugLlmCall 转成调试端点返回的形状。"""
+    try:
+        messages = json.loads(row.messages_json or "")
+    except (TypeError, ValueError):
+        messages = row.messages_json or ""
+    created_at = row.created_at
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        created_at = created_at.astimezone(timezone.utc).isoformat()
+    return {
+        "id": str(row.id),
+        "created_at": created_at,
+        "request_id": row.request_id,
+        "user_id": row.user_id,
+        "operation": row.operation,
+        "model_name": row.model_name,
+        "message_count": row.message_count,
+        "prompt_chars": row.prompt_chars,
+        "response_chars": row.response_chars,
+        "truncated": row.truncated,
+        "messages": messages,
+        "response": row.raw_response,
+    }
+
+
+@app.get("/debug/llm-calls", summary="Inspect captured LLM calls")
+def list_debug_llm_calls(
+    request: Request,
+    request_id: Optional[str] = None,
+    operation: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=200),
+    _auth=Depends(verify_auth),
+):
+    """查看 LLM 抽取调用记录（调试用，默认关闭）。
+
+    同一个端点既返回开关状态又返回最近的记录，可按 request_id / operation 过滤。
+    非管理员只能看到自己 scope 的调用记录，避免读到他人的对话原文。
+    数据库不可用时返回空列表和简短的 error，不让调试功能影响主业务。
+    """
+    enabled = get_debug_llm_calls_enabled()
+    scope = enforce_memory_scope(request, _auth)
+    try:
+        stmt = select(DebugLlmCall)
+        if scope is not None:
+            # 非管理员只能看到自己 scope 的调用记录，避免读到他人的对话原文。
+            stmt = stmt.where(DebugLlmCall.user_id == scope)
+        if request_id is not None:
+            stmt = stmt.where(DebugLlmCall.request_id == request_id)
+        if operation is not None:
+            stmt = stmt.where(DebugLlmCall.operation == operation)
+        stmt = stmt.order_by(DebugLlmCall.created_at.desc()).limit(limit)
+        with SessionLocal() as session:
+            rows = session.scalars(stmt).all()
+        results = [_debug_llm_call_payload(row) for row in rows]
+        return {"enabled": enabled, "count": len(results), "results": results}
+    except Exception:
+        logging.warning("debug llm-calls query failed", exc_info=True)
+        return {"enabled": enabled, "count": 0, "results": [], "error": "query failed"}
+
+
+DEBUG_EXPORT_NOTES = (
+    "debug_source 是写入这条记忆时收到的原始对话；llm_calls 是同一 request_id 的模型调用往返；"
+    "memory 是 LLM 抽取后的结果。比对 memory 与 debug_source.messages，可判断抽取是否遗漏、改写或臆造。"
+    "没有 debug_source 的记忆说明写入时未开启该调试开关。"
+)
+
+
+def _debug_export_messages(messages_json: Any) -> Any:
+    """把 DebugLlmCall.messages_json 解析成数组；失败时退回原始字符串。"""
+    try:
+        return json.loads(messages_json or "")
+    except (TypeError, ValueError):
+        return messages_json or ""
+
+
+def _debug_iso_utc(value: Any) -> Any:
+    """把数据库里的时间统一成 UTC ISO 字符串（SQLite 读回来可能是 naive）。"""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return value
+
+
+@app.get("/debug/export", summary="Export memories with debug snapshots as one JSON")
+def export_debug_bundle(
+    request: Request,
+    user_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    top_k: int = Query(ALL_MEMORIES_LIMIT, ge=1, le=ALL_MEMORIES_LIMIT),
+    include_llm_calls: bool = Query(True),
+    _auth=Depends(verify_auth),
+):
+    """把记忆、原始消息快照与同一 request_id 的 LLM 调用导出成一个 JSON（调试用）。
+
+    非管理员只能导出自己 scope 的记忆与该 scope 下的调用记录；管理员不受限制。
+    与 /debug/llm-calls 的降级不同，导出失败会明确报错，避免返回半截数据。
+    """
+    scope = enforce_memory_scope(request, _auth)
+    if scope is not None:
+        if user_id is not None and user_id != scope:
+            raise HTTPException(status_code=403, detail="You can only access memories in your own scope.")
+        user_id = scope
+
+    filters = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
+    active_filters = {key: value for key, value in filters.items() if value}
+
+    try:
+        if active_filters:
+            response = get_memory_instance().get_all(
+                filters=active_filters, top_k=top_k, show_expired=True
+            )
+            results = response.get("results") if isinstance(response, dict) else None
+            items = results if isinstance(results, list) else []
+        else:
+            items = _list_all_memories(limit=top_k, include_source=True)["results"]
+
+        memories: List[Dict[str, Any]] = []
+        memory_request_ids: List[Optional[str]] = []
+        request_ids = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            metadata = item.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            debug_source = metadata.get(DEBUG_SOURCE_KEY)
+            if not isinstance(debug_source, dict):
+                debug_source = None
+            request_id = debug_source.get("request_id") if debug_source else None
+            if not isinstance(request_id, str):
+                request_id = None
+            if request_id is not None:
+                request_ids.add(request_id)
+            memory_request_ids.append(request_id)
+            memories.append(
+                {
+                    "id": item.get("id"),
+                    "memory": item.get("memory"),
+                    "user_id": item.get("user_id"),
+                    "agent_id": item.get("agent_id"),
+                    "run_id": item.get("run_id"),
+                    "categories": item.get("categories") or [],
+                    "hash": item.get("hash"),
+                    "created_at": item.get("created_at"),
+                    "updated_at": item.get("updated_at"),
+                    "expiration_date": item.get("expiration_date"),
+                    "debug_source": debug_source,
+                    "llm_calls": [],
+                    "metadata": {
+                        key: value for key, value in metadata.items() if key != DEBUG_SOURCE_KEY
+                    },
+                }
+            )
+
+        calls_by_request: Dict[str, List[Dict[str, Any]]] = {}
+        if include_llm_calls and request_ids:
+            stmt = select(DebugLlmCall).where(DebugLlmCall.request_id.in_(sorted(request_ids)))
+            if scope is not None:
+                # 与 list_debug_llm_calls 同一原则：非管理员不能读到他人的调用记录。
+                stmt = stmt.where(DebugLlmCall.user_id == scope)
+            stmt = stmt.order_by(DebugLlmCall.created_at.asc())
+            with SessionLocal() as session:
+                rows = session.scalars(stmt).all()
+            for row in rows:
+                calls_by_request.setdefault(row.request_id, []).append(
+                    {
+                        "request_id": row.request_id,
+                        "created_at": _debug_iso_utc(row.created_at),
+                        "operation": row.operation,
+                        "model_name": row.model_name,
+                        "message_count": row.message_count,
+                        "truncated": row.truncated,
+                        "messages": _debug_export_messages(row.messages_json),
+                        "response": row.raw_response,
+                    }
+                )
+
+        llm_call_count = 0
+        for memory, request_id in zip(memories, memory_request_ids):
+            calls = calls_by_request.get(request_id, []) if include_llm_calls and request_id else []
+            memory["llm_calls"] = calls
+            llm_call_count += len(calls)
+
+        bundle = {
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "source": "mem0-console",
+            "notes": DEBUG_EXPORT_NOTES,
+            "filters": {"user_id": user_id, "agent_id": agent_id, "run_id": run_id},
+            "counts": {
+                "memories": len(memories),
+                "memories_with_snapshot": sum(1 for item in memories if item["debug_source"] is not None),
+                "llm_calls": llm_call_count,
+            },
+            "memories": memories,
+        }
+        return JSONResponse(content=bundle)
+    except HTTPException:
+        raise
+    except Exception:
+        logging.exception("debug export failed")
+        raise upstream_error()
+
+
+DEBUG_TRACE_NOTES = (
+    "source_messages 是这次写入收到的原始对话；llm_calls 是同一 request_id 发生的全部模型调用"
+    "（自动抽取时通常是「抽取」+「分类」两次）；memories 是最终落库的记忆。"
+    "对照三者可以看出哪句话被抽成了哪条记忆、有没有遗漏或臆造。"
+)
+
+
+@app.get("/debug/trace", summary="Trace one write: source messages → LLM calls → stored memories")
+def trace_debug_write(
+    request: Request,
+    request_id: str = Query(..., min_length=1),
+    _auth=Depends(verify_auth),
+):
+    """按 request_id 追踪一次写入：原始对话 → LLM 调用 → 最终落库的记忆（调试用）。
+
+    非管理员只能看到自己 scope 的调用记录，避免读到他人的对话原文。查不到记录时
+    统一返回 ``found: false``，不区分“不存在”和“无权限”，避免泄露 request_id 是否存在。
+    """
+    scope = enforce_memory_scope(request, _auth)
+    try:
+        stmt = select(DebugLlmCall).where(DebugLlmCall.request_id == request_id)
+        if scope is not None:
+            stmt = stmt.where(DebugLlmCall.user_id == scope)
+        stmt = stmt.order_by(DebugLlmCall.created_at.asc())
+        with SessionLocal() as session:
+            rows = session.scalars(stmt).all()
+
+        if not rows:
+            return JSONResponse(
+                content={
+                    "request_id": request_id,
+                    "found": False,
+                    "user_id": None,
+                    "captured_at": None,
+                    "source_messages": None,
+                    "counts": {"llm_calls": 0, "memories": 0},
+                    "llm_calls": [],
+                    "memories": [],
+                    "notes": DEBUG_TRACE_NOTES,
+                }
+            )
+
+        user_id = next((row.user_id for row in rows if row.user_id is not None), None)
+        memories: List[Dict[str, Any]] = []
+        source_messages: Optional[List[Dict[str, Any]]] = None
+        captured_at: Optional[str] = None
+
+        if user_id is not None:
+            response = get_memory_instance().get_all(
+                filters={"user_id": user_id},
+                top_k=ALL_MEMORIES_LIMIT,
+                show_expired=True,
+            )
+            results = response.get("results") if isinstance(response, dict) else None
+            source_found = False
+            for item in results if isinstance(results, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                metadata = item.get("metadata")
+                if not isinstance(metadata, dict):
+                    continue
+                debug_source = metadata.get(DEBUG_SOURCE_KEY)
+                if not isinstance(debug_source, dict):
+                    continue
+                if debug_source.get("request_id") != request_id:
+                    continue
+
+                memory_id = item.get("id")
+                event = None
+                if memory_id is not None:
+                    try:
+                        history = get_memory_instance().history(memory_id=memory_id)
+                        if isinstance(history, list) and history:
+                            last = history[-1]
+                            if isinstance(last, dict):
+                                event = last.get("event")
+                    except Exception:
+                        event = None
+
+                memories.append(
+                    {
+                        "id": memory_id,
+                        "memory": item.get("memory"),
+                        "categories": item.get("categories") or [],
+                        "hash": item.get("hash"),
+                        "created_at": item.get("created_at"),
+                        "updated_at": item.get("updated_at"),
+                        "event": event,
+                    }
+                )
+                if not source_found:
+                    messages = debug_source.get("messages")
+                    source_messages = messages if isinstance(messages, list) else None
+                    captured_at = debug_source.get("captured_at")
+                    source_found = True
+
+        llm_calls = [
+            {
+                "created_at": _debug_iso_utc(row.created_at),
+                "operation": row.operation,
+                "model_name": row.model_name,
+                "message_count": row.message_count,
+                "prompt_chars": row.prompt_chars,
+                "response_chars": row.response_chars,
+                "truncated": row.truncated,
+                "messages": _debug_export_messages(row.messages_json),
+                "response": row.raw_response,
+            }
+            for row in rows
+        ]
+
+        bundle = {
+            "request_id": request_id,
+            "found": True,
+            "user_id": user_id,
+            "captured_at": captured_at,
+            "source_messages": source_messages,
+            "counts": {"llm_calls": len(llm_calls), "memories": len(memories)},
+            "llm_calls": llm_calls,
+            "memories": memories,
+            "notes": DEBUG_TRACE_NOTES,
+        }
+        return JSONResponse(content=bundle)
+    except HTTPException:
+        raise
+    except Exception:
+        logging.exception("debug trace failed")
+        raise upstream_error()
+
+
+@app.post("/debug/llm-calls", summary="Enable or disable the LLM-call debug capture")
+def set_debug_llm_calls(body: DebugLlmCallsConfig, _auth=Depends(require_admin)):
+    """打开或关闭 LLM 调用调试记录（管理员）。
+
+    默认关闭；开启后每次 LLM chat 调用会把 prompt 与原始返回写进独立的调试表，
+    仅用于排查「记忆抽取为什么不对」，可能包含敏感内容。
+    """
+    return {"enabled": set_debug_llm_calls_enabled(bool(body.enabled))}
+
+
+@app.delete("/debug/llm-calls", summary="Clear captured LLM calls")
+def clear_debug_llm_calls(_auth=Depends(require_admin)):
+    """清空调试用的 LLM 调用记录（管理员）。"""
+    try:
+        with SessionLocal() as session:
+            result = session.execute(delete(DebugLlmCall))
+            session.commit()
+        return {"deleted": result.rowcount}
+    except Exception:
+        raise upstream_error()
+
+
 class DefaultExpiryConfig(BaseModel):
     days: Optional[int] = Field(
         None,
@@ -932,9 +1326,17 @@ def add_memory(memory_create: MemoryCreate, request: Request, _auth=Depends(veri
         metadata = dict(params.get("metadata") or {})
         metadata["categories"] = manual_categories
         params["metadata"] = metadata
+    messages_payload = [m.model_dump() for m in memory_create.messages]
+    if get_debug_source_messages_enabled() and params.get("infer") is not False:
+        debug_metadata = dict(params.get("metadata") or {})
+        debug_metadata[DEBUG_SOURCE_KEY] = capture_source_messages(
+            messages_payload,
+            request_id=current_usage_context().get("request_id"),
+        )
+        params["metadata"] = debug_metadata
     set_usage_context(user_id=memory_create.user_id, operation="add")
     try:
-        response = get_memory_instance().add(messages=[m.model_dump() for m in memory_create.messages], **params)
+        response = get_memory_instance().add(messages=messages_payload, **params)
         if response.get("results"):
             telemetry.log_dashboard_nudge_once(DASHBOARD_URL)
         return JSONResponse(content=response)
@@ -944,7 +1346,6 @@ def add_memory(memory_create: MemoryCreate, request: Request, _auth=Depends(veri
         raise upstream_error()
 
 
-ALL_MEMORIES_LIMIT = 1000
 _RESERVED_PAYLOAD_KEYS = {
     "data",
     "user_id",
@@ -958,9 +1359,9 @@ _RESERVED_PAYLOAD_KEYS = {
 }
 
 
-def _serialize_memory(row: Any) -> Dict[str, Any]:
+def _serialize_memory(row: Any, *, include_source: bool = False) -> Dict[str, Any]:
     payload = getattr(row, "payload", None) or {}
-    return {
+    result = {
         "id": getattr(row, "id", None),
         "memory": payload.get("data"),
         "user_id": payload.get("user_id"),
@@ -973,12 +1374,15 @@ def _serialize_memory(row: Any) -> Dict[str, Any]:
         "created_at": payload.get("created_at"),
         "updated_at": payload.get("updated_at"),
     }
+    if not include_source:
+        return strip_debug_source(result)
+    return result
 
 
-def _list_all_memories(limit: int = ALL_MEMORIES_LIMIT) -> Dict[str, Any]:
+def _list_all_memories(limit: int = ALL_MEMORIES_LIMIT, *, include_source: bool = False) -> Dict[str, Any]:
     results = get_memory_instance().vector_store.list(top_k=limit)
     rows = results[0] if results and isinstance(results, list) and isinstance(results[0], list) else results or []
-    return {"results": [_serialize_memory(row) for row in rows]}
+    return {"results": [_serialize_memory(row, include_source=include_source) for row in rows]}
 
 
 @app.get("/memories", summary="Get memories")
@@ -989,6 +1393,7 @@ def get_all_memories(
     agent_id: Optional[str] = None,
     top_k: Optional[int] = Query(None, ge=0, le=ALL_MEMORIES_LIMIT),
     show_expired: bool = Query(False),
+    include_source: bool = Query(False, description="Include the raw-message debug snapshot in each item."),
     _auth=Depends(verify_auth),
 ):
     """Retrieve stored memories. Lists all memories when no identifier is provided (admin only).
@@ -1006,7 +1411,10 @@ def get_all_memories(
                 raise HTTPException(status_code=403, detail="You can only access memories in your own scope.")
         if not any([user_id, run_id, agent_id]):
             # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
-            return _list_all_memories(limit=top_k if top_k is not None else ALL_MEMORIES_LIMIT)
+            return _list_all_memories(
+                limit=top_k if top_k is not None else ALL_MEMORIES_LIMIT,
+                include_source=include_source,
+            )
         filters = {
             k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v
         }
@@ -1014,7 +1422,12 @@ def get_all_memories(
         if top_k is not None:
             params["top_k"] = top_k
         params["show_expired"] = show_expired
-        return get_memory_instance().get_all(**params)
+        results = get_memory_instance().get_all(**params)
+        if not include_source and isinstance(results, dict):
+            items = results.get("results")
+            if isinstance(items, list):
+                results = {**results, "results": [strip_debug_source(item) for item in items]}
+        return results
     except HTTPException:
         raise
     except Exception:
@@ -1034,7 +1447,12 @@ def get_memory(memory_id: str, request: Request, _auth=Depends(verify_auth)):
 
 
 @app.post("/search", summary="Search memories")
-def search_memories(search_req: SearchRequest, request: Request, _auth=Depends(verify_auth)):
+def search_memories(
+    search_req: SearchRequest,
+    request: Request,
+    include_source: bool = Query(False, description="Include the raw-message debug snapshot in each item."),
+    _auth=Depends(verify_auth),
+):
     """Search for memories based on a query.
 
     Non-admin callers are forced to ``filters["user_id"] == memory_scope``; any client
@@ -1074,6 +1492,8 @@ def search_memories(search_req: SearchRequest, request: Request, _auth=Depends(v
         results = response.get("results") if isinstance(response, dict) else None
         if isinstance(results, list):
             response["results"] = [item for item in results if review_status_of(item) != REJECTED]
+            if not include_source:
+                response["results"] = [strip_debug_source(item) for item in response["results"]]
         return response
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

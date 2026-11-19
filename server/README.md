@@ -292,6 +292,52 @@ curl -X POST http://localhost:8888/memories \
 
 审核是**后台管理动作**：待审核的记忆仍会被语义检索召回；只有「已驳回」不参与召回。
 
+## 调试：原始消息与 LLM 调用
+
+记忆抽取出错时，落库的只有 LLM 提炼出的 fact：原始对话用完即丢，prompt 与模型返回也没有留痕，
+「这条记忆是从哪句话抽出来的 / 为什么漏了一条」事后无法复盘。两个调试开关（**默认都关闭**）补上这段
+留痕，关闭时行为与没有该功能时完全一致。
+
+| 开关 | 作用 | 数据落在哪 |
+| --- | --- | --- |
+| `debug_source_messages` | 新写入的记忆带上本轮请求的原始 `messages` 快照（只对自动抽取生效，`infer: false` 直写不记录） | 记忆 metadata 的 `debug_source` 字段 |
+| `debug_llm_calls` | 每次 LLM chat 调用的 prompt 与原始返回 | 独立表 `debug_llm_calls`（迁移 `010`），只保留最近 2000 条、每写 50 条裁剪一次 |
+
+接口：
+
+- `GET /debug/source-messages` 读开关、`POST /debug/source-messages` 改开关（仅管理员，body `{"enabled": true}`）。
+- `GET /debug/llm-calls` 看最近调用，支持 `request_id` / `operation` / `limit`（1–200，默认 20）；非管理员
+  只能看到自己 scope 的记录，避免读到他人对话原文。
+- `POST /debug/llm-calls` 改开关、`DELETE /debug/llm-calls` 清空记录（均仅管理员）。
+- `GET /debug/export` 把记忆 + `debug_source` + 同一 `request_id` 的 LLM 调用导出成一个 JSON，可按
+  `user_id` / `agent_id` / `run_id` 过滤，`include_llm_calls=false` 可只导记忆；导出失败直接报错，不返回半截数据。
+- `GET /debug/trace?request_id=...` 追一次写入：原始对话 → LLM 调用 → 最终落库的记忆；查不到统一返回
+  `found: false`，不区分「不存在」与「无权限」，避免探测 request_id。
+
+`GET /memories` 与 `POST /search` 支持 `include_source=true` 读回快照；普通响应默认剥掉 `debug_source`，
+不会把原文快照带进日常业务。
+
+控制台入口：侧边栏「调试」页（`/debug`）——两个开关、最近 LLM 调用列表、按 `request_id` 追踪，以及
+「导出 JSON」按钮（文件名 `mem0-debug-<scope>-<时间>.json`，导出后用 toast 显示条数摘要）。
+
+```bash
+# 打开两个开关
+curl -X POST http://localhost:8888/debug/source-messages \
+  -H "Authorization: Bearer $TOKEN" -d '{"enabled": true}'
+curl -X POST http://localhost:8888/debug/llm-calls \
+  -H "Authorization: Bearer $TOKEN" -d '{"enabled": true}'
+
+# 写入一条记忆后按 request_id 复盘
+# （request_id 见该记忆 metadata.debug_source.request_id）
+curl "http://localhost:8888/debug/trace?request_id=$REQUEST_ID" -H "Authorization: Bearer $TOKEN"
+
+# 导出某个 user 的全部调试数据
+curl "http://localhost:8888/debug/export?user_id=alice" -H "Authorization: Bearer $TOKEN" -o debug.json
+```
+
+开关打开后会记录用户原文与模型输出，**属敏感数据**：只用于排查，用完请关掉开关、
+`DELETE /debug/llm-calls` 清空记录，并删掉导出的 JSON。
+
 ## 遥测
 
 **本分支默认关闭**（上游默认开启，与 Mem0 OSS 库一致）。下面的事件实现仍在，开启后每安装最多发两条

@@ -137,6 +137,53 @@ update re-runs tagging, and search accepts `filters={"categories": {"in": [...]}
 backed by the fork's array-aware pgvector filtering). Category names are returned verbatim — never
 translated or rewritten. Edit the JSON and restart `mem0-server` to use your own set.
 
+## Debugging: source messages and LLM calls
+
+When memory extraction fails, the only thing that lands in the database is the fact the LLM
+distilled: the original conversation is discarded, and neither the prompt nor the model output is
+kept. "Which sentence produced this memory / why was one missing" cannot be reconstructed after
+the fact. Two debug switches (**both off by default**) record that trail; with them off, behavior
+is identical to a build without the feature.
+
+| Switch | Effect | Stored in |
+| --- | --- | --- |
+| `debug_source_messages` | New memories carry a snapshot of the request's original `messages` (automatic extraction only; `infer: false` direct writes are not recorded) | The `debug_source` field in memory metadata |
+| `debug_llm_calls` | The prompt and raw response of every LLM chat call | A dedicated `debug_llm_calls` table (migration `010`), keeping the newest 2000 rows and pruning every 50 writes |
+
+Endpoints:
+
+- `GET /debug/source-messages` reads the switch, `POST /debug/source-messages` flips it (admin only, body `{"enabled": true}`).
+- `GET /debug/llm-calls` lists recent calls with `request_id` / `operation` / `limit` (1–200, default 20); non-admins see only records in their own scope, so they cannot read other people's conversations.
+- `POST /debug/llm-calls` flips the switch, `DELETE /debug/llm-calls` clears the records (both admin only).
+- `GET /debug/export` exports memories + `debug_source` + the LLM calls sharing a `request_id` as one JSON file. Filter by `user_id` / `agent_id` / `run_id`; `include_llm_calls=false` exports memories only. A failed export raises an error instead of returning partial data.
+- `GET /debug/trace?request_id=...` follows one write: source conversation → LLM calls → the memory that was finally stored. A miss always returns `found: false`, with no distinction between "does not exist" and "no permission", so request IDs cannot be probed.
+
+`GET /memories` and `POST /search` accept `include_source=true` to read the snapshot back; ordinary
+responses strip `debug_source` by default, keeping source text out of day-to-day traffic.
+
+Console entry: the **Debug** page in the sidebar (`/debug`) — both switches, a list of recent LLM
+calls, tracing by `request_id`, and an **Export JSON** button (file name
+`mem0-debug-<scope>-<time>.json`; a toast shows the record count afterwards).
+
+```bash
+# Turn both switches on
+curl -X POST http://localhost:8888/debug/source-messages \
+  -H "Authorization: Bearer $TOKEN" -d '{"enabled": true}'
+curl -X POST http://localhost:8888/debug/llm-calls \
+  -H "Authorization: Bearer $TOKEN" -d '{"enabled": true}'
+
+# Write a memory, then replay it by request_id
+# (the request_id is in that memory's metadata.debug_source.request_id)
+curl "http://localhost:8888/debug/trace?request_id=$REQUEST_ID" -H "Authorization: Bearer $TOKEN"
+
+# Export all debug data for one user
+curl "http://localhost:8888/debug/export?user_id=alice" -H "Authorization: Bearer $TOKEN" -o debug.json
+```
+
+With the switches on, user text and model output are recorded and **count as sensitive data**: use
+them for troubleshooting only, then turn the switches off, clear the records with
+`DELETE /debug/llm-calls`, and delete the exported JSON.
+
 ## Telemetry
 
 **Disabled by default in this fork** (upstream turns it on, matching the Mem0 OSS library). The

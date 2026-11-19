@@ -23,6 +23,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from debug_capture import DEBUG_LLM_CALLS_KEEP
+
 logger = logging.getLogger(__name__)
 
 _usage_ctx: contextvars.ContextVar[dict] = contextvars.ContextVar(
@@ -46,6 +48,10 @@ EMBEDDER = "embedder"
 RERANKER = "reranker"
 
 _installed = False
+
+# 调试表清理节流：每写入 _CLEANUP_EVERY 条触发一次裁剪。
+_CLEANUP_EVERY = 50
+_capture_writes = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -227,6 +233,82 @@ def _model_of(payload: Any) -> Optional[str]:
     return None
 
 
+def _capture_llm_call(messages: Any, response: Any, kwargs: Any) -> None:
+    """调试开关打开时，把这次 chat 调用的 prompt 与返回写进 debug_llm_calls。"""
+    global _capture_writes
+    try:
+        if _suppressed.get():
+            return
+        # 延迟导入开关，避免模块加载期的循环依赖（与 _record 里延迟 import 同理）。
+        from server_state import get_debug_llm_calls_enabled
+
+        if not get_debug_llm_calls_enabled():
+            return
+
+        try:
+            response_text = response.choices[0].message.content
+        except (AttributeError, IndexError, TypeError):
+            response_text = ""
+
+        import debug_capture
+
+        ctx = _usage_ctx.get()
+        fields = debug_capture.capture_llm_call(
+            messages=messages,
+            response_text=response_text,
+            request_id=ctx.get("request_id"),
+            user_id=ctx.get("user_id"),
+            operation=ctx.get("operation"),
+            model_name=_model_of(kwargs) or getattr(response, "model", None),
+        )
+
+        from db import SessionLocal
+        from models import DebugLlmCall
+
+        db = SessionLocal()
+        try:
+            db.add(DebugLlmCall(**fields))
+            db.commit()
+        finally:
+            db.close()
+
+        _capture_writes += 1
+        if _capture_writes % _CLEANUP_EVERY == 0:
+            _trim_llm_calls()
+    except Exception:
+        logger.exception("debug llm-call capture failed")
+
+
+def _trim_llm_calls() -> None:
+    """只保留最近 DEBUG_LLM_CALLS_KEEP 条，避免调试表无限增长。"""
+    try:
+        from sqlalchemy import text
+
+        from db import SessionLocal
+
+        # 调用时读取（而不是 import 时固化），测试可以 patch 这个值。
+        keep = DEBUG_LLM_CALLS_KEEP
+        db = SessionLocal()
+        try:
+            # 派生表强制 SQLite 先算出 ORDER BY / LIMIT，再让外层 NOT IN 求值；
+            # PostgreSQL 同样支持这种写法。
+            db.execute(
+                text(
+                    "DELETE FROM debug_llm_calls WHERE id NOT IN ("
+                    "SELECT id FROM ("
+                    "SELECT id FROM debug_llm_calls ORDER BY created_at DESC LIMIT :keep"
+                    ")"
+                    ")"
+                ),
+                {"keep": keep},
+            )
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        logger.exception("failed to trim debug_llm_calls")
+
+
 # --------------------------------------------------------------------------- #
 # 安装钩子
 # --------------------------------------------------------------------------- #
@@ -264,6 +346,10 @@ def _install_openai_hooks() -> None:
                     )
             except Exception:
                 logger.exception("usage hook (chat completions) failed")
+            try:
+                _capture_llm_call(kwargs.get("messages"), response, kwargs)
+            except Exception:
+                logger.exception("debug llm-call capture failed")
             return response
 
         chat_create._mem0_usage_patched = True  # type: ignore[attr-defined]
