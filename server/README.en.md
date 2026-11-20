@@ -82,6 +82,121 @@ Then open `http://localhost:3000` and complete the setup wizard.
 - Auth is enabled by default.
 - `AUTH_DISABLED=true` exists for local development only and should not be used in production.
 
+## Multi-user and the web console
+
+`server/console` is a Vite SPA independent of `server/dashboard` that reaches this server through an
+nginx same-origin reverse proxy (`/api/xxx` → `/xxx`). Both frontends can be used at the same time:
+the server supports returning the token in the response body (how the dashboard works today) and
+storing the refresh token in an httpOnly cookie (the console).
+
+### Cookie sessions
+
+`/auth/register`, `/auth/login`, and `/auth/refresh` all do the following on success:
+
+- Return the original `access_token` / `refresh_token` in the response body (the dashboard is
+  unaffected).
+- Additionally write the refresh token with `Set-Cookie`: `HttpOnly`, `SameSite=Lax`, `Path=/`,
+  `Max-Age=2592000` (30 days), with `Secure` controlled by `CONSOLE_COOKIE_SECURE` (inferred from
+  whether `DASHBOARD_URL` is `https://` when unset).
+
+`POST /auth/refresh` reads `body.refresh_token` first and falls back to the cookie when it is
+missing; if both are missing it returns 401. The refresh token is still single-use: the old jti is
+marked as used and rotated (a replay returns 401). `POST /auth/logout` requires no login and always
+returns 200: when there is a usable refresh token it marks its jti as used and clears the cookie
+(`Max-Age=0`), so repeated calls are idempotent. `POST /auth/register` still only allows creating
+the **first** admin; every other account is created by an admin through `/users`.
+
+| Env var | Default | Description |
+| --- | --- | --- |
+| `CONSOLE_COOKIE_NAME` | `mem0_console_rt` | Cookie name for the refresh token |
+| `CONSOLE_COOKIE_SECURE` | Inferred from `DASHBOARD_URL` | The cookie's `Secure` flag; use `true` on TLS |
+| `CORS_ORIGINS` | Empty | Extra origins (comma-separated), deduplicated with `DASHBOARD_URL`; not `*` |
+
+On the browser side, call it with `fetch(..., {credentials: "include"})`; the access token still goes
+in the `Authorization: Bearer <token>` header.
+
+### nginx same-origin reverse proxy example
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name mem0.example.com;
+
+    # Static assets: Vite build output
+    root /usr/share/nginx/html;
+    location / {
+        try_files $uri /index.html;
+    }
+
+    # /api/xxx -> http://mem0:8000/xxx (the trailing / in proxy_pass strips the /api prefix)
+    location /api/ {
+        proxy_pass http://mem0:8000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Because the console and the API share an origin, the cookie does not need `SameSite=None`, and the
+API domain does not need to be exposed to the browser.
+
+### Users and `memory_scope`
+
+An admin creates regular accounts through `POST /users` with `role` set to `user` or `admin`, and can
+specify `memory_scope` (any string of up to 128 characters, usually the `user_id` for that account).
+The user response body contains only
+`id/name/email/role/memory_scope/is_active/created_at/last_login_at` and never includes
+`password_hash`.
+
+- **admin**: unrestricted; can list, search, and modify any memory (same as the previous behavior).
+- **Regular user with a `memory_scope` assigned**:
+  - `GET /memories` must include `user_id` equal to the user's own scope, otherwise 403; passing only
+    `agent_id`/`run_id` also returns 403.
+  - `POST /search` forces `filters["user_id"] = scope` (the client value is overwritten;
+    `agent_id`/`run_id` are kept).
+  - `POST /memories` forces `user_id = scope` (overwriting the client value; other identifiers are
+    kept).
+  - `GET/PUT/DELETE /memories/{id}`, `GET /memories/{id}/history`: any memory not belonging to the
+    user returns 404 (existence is not leaked).
+  - `GET /entities` returns only the user's own `user` entity (an empty array when there are no
+    memories).
+- **Regular user without a `memory_scope` assigned**: every memory-related endpoint returns 403
+  (fail closed); an admin must assign one first.
+- **API key**: inherits the creator's identity and scope; keys created by a non-admin are likewise
+  limited by the scope.
+- The `user_id` in this terminology is the memory's owner identifier, not a database primary key; an
+  admin can adjust `memory_scope` through `PATCH /users/{id}`, and later requests take effect
+  immediately.
+
+Accounts with `is_active=false` are rejected on login, on refresh, and on any request carrying an
+already-issued access token (401, without distinguishing "wrong password" from "deactivated"). The
+last admin in the enabled state cannot be demoted, deactivated, or deleted (the last admin also
+cannot delete themselves).
+
+### Database migration
+
+The user table adds `memory_scope` and `is_active`, and drops the "at most one admin" partial unique
+index created by 004 (allowing a second admin to be created; last-admin protection is now handled by
+the API layer). The container runs `alembic upgrade head` automatically on startup, or you can run it
+manually:
+
+```bash
+cd server
+
+# Docker stack
+docker compose exec mem0 alembic upgrade head
+docker compose exec mem0 alembic downgrade 008   # roll back (requires admin count ≤ 1)
+
+# Or use a local Python environment (with server/ as the working directory)
+alembic upgrade head
+```
+
+> Before rolling back to 008 you must ensure only one admin remains: the partial unique index from 004
+> fails to be recreated when multiple admins exist, and the migration errors out early while leaving
+> 009 unchanged.
+
 ## Forgotten password
 
 Reset an admin password from the host while the stack is running:
@@ -136,6 +251,77 @@ The fork ships a Chinese category taxonomy for server-side tagging as the single
 update re-runs tagging, and search accepts `filters={"categories": {"in": [...]}}` (array membership,
 backed by the fork's array-aware pgvector filtering). Category names are returned verbatim — never
 translated or rewritten. Edit the JSON and restart `mem0-server` to use your own set.
+
+## Manual memory entry
+
+By default `POST /memories` runs LLM extraction: facts are distilled from `messages` before they are
+stored. Passing `infer: false` switches to a direct write instead — message content is stored as-is,
+with no LLM extraction, no rewriting, and no automatic categorization. Useful for backfilling,
+corrections, or cases that need precise control over wording.
+
+For direct writes, the optional field `categories: string[]` lets you specify categories manually.
+There are three constraints:
+
+- Must be used together with `infer: false`. In automatic extraction mode (`infer` omitted or `true`),
+  passing `categories` returns 400.
+- Mutually exclusive with `custom_categories`; passing both returns 400.
+- The server trims, drops empty entries, and deduplicates; at most 20 items, and more than that
+  returns 400.
+
+Omitting `categories` is a pure direct write with no categorization.
+
+Manually written memories are likewise "pending review" by default (no `review_status` in the
+payload), and review fields can still only be written by `POST /memories/{id}/review`; see
+[Memory review](#memory-review).
+
+```bash
+curl -X POST http://localhost:8888/memories \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{
+    "messages": [{"role": "user", "content": "用户偏好深色主题，不喜欢动画效果。"}],
+    "user_id": "alice",
+    "infer": false,
+    "categories": ["技术偏好"]
+  }'
+```
+
+Console entry: on the Memories page → **New memory** → toggle **Manual entry** at the top; category
+tags are optional and the submit button reads **Write memory**.
+
+## Memory review
+
+Newly written memories are "pending review" by default: a payload without a `review_status` field
+means pending review, so historical memories also enter the queue. On the console's **Memory review**
+page, an admin approves or rejects each item by **temporary memory (with an expiry date) / permanent
+memory (without an expiry date)** and by **category**; the review verdict is written directly into the
+memory's metadata, with no new table:
+
+| Field | Meaning |
+| --- | --- |
+| `review_status` | `approved` approved / `rejected` rejected; omitted = pending review |
+| `reviewed_by` | Reviewer email |
+| `reviewed_at` | Review time (ISO 8601) |
+| `review_note` | Review note (rejection reason); cleared when approved again |
+
+Endpoints:
+
+- `POST /memories/{memory_id}/review` with body `{"action": "approve" | "reject", "note": "optional"}`,
+  admin only. An invalid action returns 400, a missing memory returns 404, and a `note` longer than
+  500 characters returns 422.
+- Approved memories no longer appear in the review list and can be viewed in the memory library by
+  filtering on **Approved**; rejected memories are hidden from the memory library's default list and
+  from `POST /search`, but the data is retained and can be restored or permanently deleted in the
+  console (`DELETE /memories/{id}`).
+- The review page supports editing the text, categories, and expiry date in place (after saving, the
+  item stays in the queue and you can click **Save and approve**); you can also click **Delete** to
+  skip rejection and remove the memory entirely.
+- When clients write (`POST /memories`, `PUT /memories/{id}`) with extra `review_status` /
+  `reviewed_by` / `reviewed_at` / `review_note`, the server strips them; the review verdict can
+  only be written by the review endpoint.
+
+Review is a **back-office administrative action**: pending memories are still recalled by semantic
+search; only "rejected" memories take no part in recall.
 
 ## Debugging: source messages and LLM calls
 
