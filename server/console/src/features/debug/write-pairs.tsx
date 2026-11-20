@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, RefreshCw } from "lucide-react";
 import { useSession } from "@/lib/session";
@@ -6,14 +6,19 @@ import { cn, errorMessage, formatDateTime } from "@/lib/utils";
 import { Badge, Button, Card, Checkbox, Input, Select } from "@/ui/primitives";
 import { EmptyState } from "@/ui/feedback";
 import { useToast } from "@/ui/toast";
-import { debugKeys, exportDebugWrites, fetchDebugWrites } from "./debug-api";
+import { debugKeys, exportDebugWrites, fetchDebugTrace, fetchDebugWrites } from "./debug-api";
 import {
   buildWritesExportFilename,
   downloadJson,
   summarizeWritesBundle,
 } from "./export-file";
 import { MessagesBlock } from "./llm-call-list";
-import type { DebugWrite } from "./types";
+import type {
+  DebugTraceCall,
+  DebugTraceMemory,
+  DebugWrite,
+  DebugWriteSource,
+} from "./types";
 
 const LIMIT_OPTIONS = [20, 50, 100, 200];
 const COMPACT_STORAGE_KEY = "mem0.debug.writes.compact";
@@ -34,147 +39,307 @@ function persistCompactPreference(compact: boolean) {
   }
 }
 
-function SourceBadge({ source }: { source: DebugWrite["source"] }) {
+function SourceBadge({ source }: { source: DebugWriteSource }) {
   if (source === "snapshot") return <Badge tone="accent">快照</Badge>;
   if (source === "llm_call") return <Badge tone="outline">调用记录</Badge>;
   return <Badge tone="ok">两者</Badge>;
 }
 
-function WritePairItem({
-  write,
-  selected,
+interface MemoryRow {
+  key: string;
+  requestId: string;
+  memory: DebugTraceMemory;
+  categories: string[];
+  event: string | null;
+  capturedAt: string | null;
+  source: DebugWriteSource;
+  userId: string | null;
+}
+
+function flattenRows(writes: DebugWrite[]): MemoryRow[] {
+  return writes.flatMap((write) =>
+    write.memories.map((memory, index) => ({
+      key: `${write.request_id}:${memory.id ?? memory.hash ?? index}`,
+      requestId: write.request_id,
+      memory,
+      categories: memory.categories ?? [],
+      event: memory.event ?? null,
+      capturedAt: write.captured_at,
+      source: write.source,
+      userId: write.user_id,
+    })),
+  );
+}
+
+function MemoryRowItem({
+  row,
+  active,
+  checked,
   compact,
-  expanded,
-  onToggle,
-  onToggleExpanded,
-  onTrace,
+  onSelect,
+  onToggleChecked,
 }: {
-  write: DebugWrite;
-  selected: boolean;
+  row: MemoryRow;
+  active: boolean;
+  checked: boolean;
   compact: boolean;
-  expanded: boolean;
-  onToggle: () => void;
-  onToggleExpanded: () => void;
-  onTrace: (requestId: string) => void;
+  onSelect: () => void;
+  onToggleChecked: () => void;
 }) {
-  const collapsed = compact && !expanded;
+  const visibleCategories = row.categories.slice(0, 2);
+  const extraCategoryCount = row.categories.length - visibleCategories.length;
 
   return (
-    <details open className="group px-3 py-2">
-      <summary className="cursor-pointer select-none space-y-1 text-xs text-ink-soft marker:text-ink-faint">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex" onClick={(event) => event.stopPropagation()}>
-            <Checkbox
-              aria-label={`选择 ${write.request_id}`}
-              checked={selected}
-              onChange={() => onToggle()}
-            />
-          </span>
-          <span className="font-mono text-ink">{write.request_id}</span>
-          <span className="text-ink-faint">{formatDateTime(write.captured_at)}</span>
-          <SourceBadge source={write.source} />
-          <span className="text-ink-faint">记忆 {write.memories.length} 条</span>
-          <span className="text-ink-faint">调用 {write.llm_call_count} 次</span>
-          {write.input_truncated ? <Badge tone="warn">输入已截断</Badge> : null}
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onTrace(write.request_id);
-            }}
+    <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={active}
+      className={cn(
+        "cursor-pointer space-y-2 px-3 py-2.5 transition-colors",
+        active
+          ? "border-l-2 border-accent bg-accent-soft"
+          : "border-l-2 border-transparent hover:bg-panel-2/40",
+      )}
+      onClick={onSelect}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onSelect();
+        }
+      }}
+    >
+      <div className="flex items-start gap-2">
+        <span
+          className="mt-0.5 inline-flex"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
+        >
+          <Checkbox
+            aria-label={`选择 ${row.requestId}`}
+            checked={checked}
+            onChange={() => onToggleChecked()}
+          />
+        </span>
+        <div className="min-w-0 flex-1 space-y-2">
+          <p
+            className={cn(
+              "text-sm text-ink",
+              compact ? "line-clamp-2" : "whitespace-pre-wrap",
+            )}
           >
-            查看时间线
-          </Button>
-          {compact ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              aria-expanded={expanded}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onToggleExpanded();
-              }}
-            >
-              {expanded ? "收起" : "展开全文"}
-            </Button>
-          ) : null}
+            {row.memory.memory || "—"}
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {visibleCategories.map((category) => (
+              <Badge key={category} tone="accent">
+                {category}
+              </Badge>
+            ))}
+            {extraCategoryCount > 0 ? (
+              <Badge tone="accent">+{extraCategoryCount}</Badge>
+            ) : null}
+            {row.event ? <Badge tone="outline">{row.event}</Badge> : null}
+            <SourceBadge source={row.source} />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-faint">
+            <span>{formatDateTime(row.capturedAt)}</span>
+            <span className="min-w-0 truncate">user_id：{row.userId || "—"}</span>
+            <span className="min-w-0 truncate font-mono">{row.requestId}</span>
+          </div>
         </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-ink-faint">
-          <span>user_id：{write.user_id || "—"}</span>
-          <span>消息数：{write.message_count}</span>
+      </div>
+    </div>
+  );
+}
+
+function TraceCallItem({ call }: { call: DebugTraceCall }) {
+  return (
+    <details className="rounded-lg border border-line bg-panel-2/40">
+      <summary className="cursor-pointer select-none space-y-1 p-3 text-xs text-ink-soft marker:text-ink-faint">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-ink">{formatDateTime(call.created_at)}</span>
+          <Badge tone="outline">{call.operation || "—"}</Badge>
+          <span className="font-mono">{call.model_name || "—"}</span>
+          {call.truncated ? <Badge tone="warn">已截断</Badge> : null}
         </div>
+        <p className="text-[11px] text-ink-faint">
+          prompt {call.prompt_chars ?? 0} 字符 / 返回 {call.response_chars ?? 0} 字符
+        </p>
       </summary>
-
-      <div className="mt-3 grid gap-3 border-t border-line pt-3 md:grid-cols-2">
+      <div className="space-y-3 border-t border-line p-3">
         <section className="space-y-1.5">
-          <p className="text-xs font-medium text-ink">
-            输入消息（{write.message_count} 条）
-          </p>
-          {write.input_messages.length > 0 ? (
-            collapsed ? (
-              <div className="space-y-2">
-                {write.input_messages.map((message, index) => (
-                  <div key={index} className="space-y-1">
-                    <p className="text-[11px] font-medium uppercase tracking-wide text-ink-faint">
-                      {message.role || "unknown"}
-                    </p>
-                    <p className="line-clamp-6 whitespace-pre-wrap break-words rounded-lg border border-line bg-panel-2/60 p-3 font-mono text-xs leading-5 text-ink-soft">
-                      {message.content}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="max-h-80 overflow-auto pr-1">
-                <MessagesBlock messages={write.input_messages} />
-              </div>
-            )
-          ) : (
-            <p className="text-xs text-ink-faint">未记录输入消息</p>
-          )}
+          <p className="text-xs font-medium text-ink">Prompt messages</p>
+          <MessagesBlock messages={call.messages} />
         </section>
-
         <section className="space-y-1.5">
-          <p className="text-xs font-medium text-ink">
-            输出记忆（{write.memories.length} 条）
-          </p>
-          {write.memories.length > 0 ? (
-            <div className="space-y-2">
-              {write.memories.map((memory, index) => (
-                <div
-                  key={memory.id ?? `${memory.hash ?? "memory"}-${index}`}
-                  className="space-y-1.5 rounded-lg border border-line bg-panel-2/40 p-3"
-                >
-                  <p
-                    className={cn(
-                      "whitespace-pre-wrap text-sm text-ink",
-                      collapsed && "line-clamp-3",
-                    )}
-                  >
-                    {memory.memory || "—"}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {(memory.categories ?? []).map((category) => (
-                      <Badge key={category} tone="accent">
-                        {category}
-                      </Badge>
-                    ))}
-                    {memory.event ? (
-                      <Badge tone="outline">{memory.event}</Badge>
-                    ) : null}
-                  </div>
-                </div>
-              ))}
-            </div>
+          <p className="text-xs font-medium text-ink">模型原始返回</p>
+          {call.response ? (
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-panel-2/60 p-3 font-mono text-xs leading-5 text-ink-soft">
+              {call.response}
+            </pre>
           ) : (
-            <p className="text-xs text-ink-faint">这次写入没有落库记忆</p>
+            <p className="text-xs text-ink-faint">无返回内容</p>
           )}
         </section>
       </div>
     </details>
+  );
+}
+
+function SelectedTrace({
+  selectedRow,
+  onTrace,
+}: {
+  selectedRow: MemoryRow | null;
+  onTrace: (requestId: string) => void;
+}) {
+  const requestId = selectedRow?.requestId ?? "";
+  const traceQuery = useQuery({
+    queryKey: debugKeys.trace(requestId),
+    queryFn: ({ signal }) => fetchDebugTrace(requestId, signal),
+    enabled: Boolean(requestId),
+  });
+
+  const trace = traceQuery.data;
+  const headerUserId = trace?.user_id ?? selectedRow?.userId ?? null;
+  const headerCapturedAt = trace?.captured_at ?? selectedRow?.capturedAt ?? null;
+  const headerSource = selectedRow?.source;
+  const selectedMemoryId = selectedRow?.memory.id ?? null;
+  const inputMessages = trace?.source_messages ?? [];
+
+  return (
+    <div className="md:sticky md:top-4">
+      <div className="max-h-[70vh] overflow-auto rounded-lg border border-line">
+        <div className="space-y-2 border-b border-line bg-panel-2/40 p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 truncate font-mono text-xs text-ink">
+              {requestId || "未选择记忆"}
+            </span>
+            {headerSource ? <SourceBadge source={headerSource} /> : null}
+            <span className="text-[11px] text-ink-faint">
+              {formatDateTime(headerCapturedAt)}
+            </span>
+            <span className="min-w-0 truncate text-[11px] text-ink-faint">
+              user_id：{headerUserId || "—"}
+            </span>
+            {trace ? (
+              <span className="text-[11px] text-ink-faint">
+                本次调用 {trace.counts.llm_calls} 次 / 落库 {trace.counts.memories} 条
+              </span>
+            ) : null}
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!requestId}
+              onClick={() => onTrace(requestId)}
+            >
+              打开下方时间线
+            </Button>
+          </div>
+        </div>
+
+        {!selectedRow ? (
+          <p className="p-4 text-sm text-ink-faint">
+            选择左侧任意一条记忆，即可在这里查看它被写进库的完整过程。
+          </p>
+        ) : traceQuery.isLoading ? (
+          <p className="p-4 text-sm text-ink-soft">正在读取过程…</p>
+        ) : traceQuery.isError ? (
+          <p className="m-3 rounded-lg border border-danger/30 bg-danger-soft/40 px-3 py-2 text-xs leading-5 text-ink">
+            读取写入过程失败：{errorMessage(traceQuery.error, "未知错误")}
+          </p>
+        ) : trace && !trace.found ? (
+          <p className="m-3 rounded-lg border border-warn/30 bg-warn-soft px-3 py-2 text-xs leading-5 text-ink">
+            没有找到这次写入的过程记录：写入时两个调试开关都未开启，或记录已被清空。左侧记忆本身仍然可见。
+          </p>
+        ) : trace ? (
+          <div className="space-y-4 p-3">
+            <section className="space-y-1.5">
+              <p className="text-xs font-medium text-ink">
+                输入消息（{inputMessages.length} 条）
+              </p>
+              {inputMessages.length > 0 ? (
+                <MessagesBlock messages={trace.source_messages} />
+              ) : (
+                <p className="text-xs text-ink-faint">
+                  未记录输入消息（写入时可能未开启原始消息快照）
+                </p>
+              )}
+            </section>
+
+            <section className="space-y-2">
+              <p className="text-xs font-medium text-ink">
+                模型调用（{trace.counts.llm_calls} 次）
+              </p>
+              {trace.llm_calls.length > 0 ? (
+                <div className="space-y-2">
+                  {trace.llm_calls.map((call, index) => (
+                    <TraceCallItem
+                      key={`${call.created_at ?? "call"}-${index}`}
+                      call={call}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-ink-faint">这次写入没有记录到模型调用。</p>
+              )}
+            </section>
+
+            <section className="space-y-2">
+              <p className="text-xs font-medium text-ink">
+                本次落库记忆（{trace.counts.memories} 条）
+              </p>
+              {trace.memories.length > 0 ? (
+                <div className="space-y-2">
+                  {trace.memories.map((memory, index) => {
+                    const isCurrent =
+                      selectedMemoryId !== null && memory.id === selectedMemoryId;
+                    return (
+                      <div
+                        key={memory.id ?? `${memory.hash ?? "memory"}-${index}`}
+                        className={cn(
+                          "space-y-1.5 rounded-lg border bg-panel-2/40 p-3",
+                          isCurrent ? "border-accent" : "border-line",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-start gap-2">
+                          <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm text-ink">
+                            {memory.memory || "—"}
+                          </p>
+                          {isCurrent ? <Badge tone="accent">当前</Badge> : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {(memory.categories ?? []).map((category) => (
+                            <Badge key={category} tone="accent">
+                              {category}
+                            </Badge>
+                          ))}
+                          {memory.event ? (
+                            <Badge tone="outline">{memory.event}</Badge>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-ink-faint">
+                  没有找到由这次写入产生的记忆（可能已被删除，或该次写入未落库）
+                </p>
+              )}
+            </section>
+          </div>
+        ) : null}
+
+        {trace?.notes ? (
+          <p className="border-t border-line px-3 py-2 text-xs leading-5 text-ink-faint">
+            {trace.notes}
+          </p>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
@@ -185,9 +350,9 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
 
   const [userId, setUserId] = useState("");
   const [limit, setLimit] = useState(20);
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [compact, setCompact] = useState<boolean>(readCompactPreference);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     persistCompactPreference(compact);
@@ -203,14 +368,29 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
   });
 
   const writes = query.data?.writes ?? [];
+  const rows = useMemo(() => flattenRows(writes), [writes]);
   const allSelected =
-    writes.length > 0 && writes.every((write) => selected.has(write.request_id));
+    rows.length > 0 && rows.every((row) => checked.has(row.key));
+  const selectedRow = rows.find((row) => row.key === selectedKey) ?? null;
   const bothDisabled =
     query.data !== undefined &&
     !query.data.enabled.source_messages &&
     !query.data.enabled.llm_calls;
 
-  const clearSelection = () => setSelected(new Set());
+  useEffect(() => {
+    if (rows.length === 0) {
+      if (selectedKey !== null) setSelectedKey(null);
+      return;
+    }
+    if (!selectedKey || !rows.some((row) => row.key === selectedKey)) {
+      setSelectedKey(rows[0]?.key ?? null);
+    }
+  }, [rows, selectedKey]);
+
+  const clearSelection = () => {
+    setChecked(new Set());
+    setSelectedKey(null);
+  };
 
   const handleUserChange = (value: string) => {
     setUserId(value);
@@ -222,27 +402,18 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
     clearSelection();
   };
 
-  const toggleOne = (requestId: string) => {
-    setSelected((current) => {
+  const toggleOne = (key: string) => {
+    setChecked((current) => {
       const next = new Set(current);
-      if (next.has(requestId)) next.delete(requestId);
-      else next.add(requestId);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
 
   const toggleAll = () => {
-    if (allSelected) clearSelection();
-    else setSelected(new Set(writes.map((write) => write.request_id)));
-  };
-
-  const toggleExpanded = (requestId: string) => {
-    setExpandedIds((current) => {
-      const next = new Set(current);
-      if (next.has(requestId)) next.delete(requestId);
-      else next.add(requestId);
-      return next;
-    });
+    if (allSelected) setChecked(new Set());
+    else setChecked(new Set(rows.map((row) => row.key)));
   };
 
   const exportMutation = useMutation({
@@ -256,8 +427,11 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
   });
 
   const handleExport = () => {
-    if (selected.size === 0) return;
-    exportMutation.mutate([...selected]);
+    if (checked.size === 0) return;
+    const requestIds = [
+      ...new Set(rows.filter((row) => checked.has(row.key)).map((row) => row.requestId)),
+    ];
+    exportMutation.mutate(requestIds);
   };
 
   return (
@@ -265,7 +439,7 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
       <div className="space-y-1">
         <p className="text-sm font-medium text-ink">写入对照</p>
         <p className="text-xs leading-5 text-ink-faint">
-          按 request_id 把每次写入聚合成「输入消息 → 输出记忆」。只开快照、只开调用记录都能列出；两者都有时标记为「两者」。每条默认展开，点标题可收起；紧凑模式下长内容折叠为几行，可展开全文。
+          左侧列出这次筛选范围内的记忆，点一条即可在右侧查看它被写进库的完整过程（输入消息 → 模型调用 → 落库结果）。勾选后可批量导出。
         </p>
       </div>
 
@@ -314,11 +488,11 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
             标准
           </Button>
         </div>
-        <span className="text-xs text-ink-faint">已选 {selected.size} 条</span>
+        <span className="text-xs text-ink-faint">已选 {checked.size} 条</span>
         <Button
           variant="secondary"
           size="sm"
-          disabled={writes.length === 0}
+          disabled={rows.length === 0}
           onClick={toggleAll}
         >
           {allSelected ? "取消全选" : "全选"}
@@ -326,7 +500,7 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
         <Button
           variant="primary"
           size="sm"
-          disabled={selected.size === 0}
+          disabled={checked.size === 0}
           loading={exportMutation.isPending}
           onClick={handleExport}
         >
@@ -364,19 +538,28 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
           description="开启上面的调试开关后，新的写入才会被记录。"
         />
       ) : (
-        <div className="divide-y divide-line rounded-lg border border-line">
-          {writes.map((write) => (
-            <WritePairItem
-              key={write.request_id}
-              write={write}
-              selected={selected.has(write.request_id)}
-              compact={compact}
-              expanded={expandedIds.has(write.request_id)}
-              onToggle={() => toggleOne(write.request_id)}
-              onToggleExpanded={() => toggleExpanded(write.request_id)}
-              onTrace={onTrace}
-            />
-          ))}
+        <div className="grid gap-3 md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+          <div className="max-h-[70vh] divide-y divide-line overflow-auto rounded-lg border border-line">
+            {rows.length > 0 ? (
+              rows.map((row) => (
+                <MemoryRowItem
+                  key={row.key}
+                  row={row}
+                  active={row.key === selectedKey}
+                  checked={checked.has(row.key)}
+                  compact={compact}
+                  onSelect={() => setSelectedKey(row.key)}
+                  onToggleChecked={() => toggleOne(row.key)}
+                />
+              ))
+            ) : (
+              <p className="px-3 py-6 text-sm text-ink-faint">
+                这次筛选范围内没有落库记忆。
+              </p>
+            )}
+          </div>
+
+          <SelectedTrace selectedRow={selectedRow} onTrace={onTrace} />
         </div>
       )}
     </Card>
