@@ -816,6 +816,71 @@ DEBUG_TRACE_NOTES = (
 )
 
 
+def _collect_trace_memories(candidates: Any, request_id: str) -> Dict[str, Any]:
+    """Pick the memories carrying ``request_id`` and build the trace response entries.
+
+    Shared by the LLM-call path and the snapshot-only fallback so both return an
+    identical ``memories`` shape. ``user_id`` is taken from the first matching memory
+    and may be ``None``.
+    """
+    memories: List[Dict[str, Any]] = []
+    source_messages: Optional[List[Dict[str, Any]]] = None
+    captured_at: Optional[str] = None
+    user_id: Optional[str] = None
+    source_found = False
+
+    for item in candidates if isinstance(candidates, list) else []:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        debug_source = metadata.get(DEBUG_SOURCE_KEY)
+        if not isinstance(debug_source, dict):
+            continue
+        if debug_source.get("request_id") != request_id:
+            continue
+
+        if not memories:
+            user_id = item.get("user_id")
+
+        memory_id = item.get("id")
+        event = None
+        if memory_id is not None:
+            try:
+                history = get_memory_instance().history(memory_id=memory_id)
+                if isinstance(history, list) and history:
+                    last = history[-1]
+                    if isinstance(last, dict):
+                        event = last.get("event")
+            except Exception:
+                event = None
+
+        memories.append(
+            {
+                "id": memory_id,
+                "memory": item.get("memory"),
+                "categories": item.get("categories") or [],
+                "hash": item.get("hash"),
+                "created_at": item.get("created_at"),
+                "updated_at": item.get("updated_at"),
+                "event": event,
+            }
+        )
+        if not source_found:
+            messages = debug_source.get("messages")
+            source_messages = messages if isinstance(messages, list) else None
+            captured_at = debug_source.get("captured_at")
+            source_found = True
+
+    return {
+        "memories": memories,
+        "source_messages": source_messages,
+        "captured_at": captured_at,
+        "user_id": user_id,
+    }
+
+
 @app.get("/debug/trace", summary="Trace one write: source messages → LLM calls → stored memories")
 def trace_debug_write(
     request: Request,
@@ -824,8 +889,10 @@ def trace_debug_write(
 ):
     """按 request_id 追踪一次写入：原始对话 → LLM 调用 → 最终落库的记忆（调试用）。
 
-    非管理员只能看到自己 scope 的调用记录，避免读到他人的对话原文。查不到记录时
-    统一返回 ``found: false``，不区分“不存在”和“无权限”，避免泄露 request_id 是否存在。
+    非管理员只能看到自己 scope 的调用记录，避免读到他人的对话原文。LLM 调用记录缺失时会
+    退回按记忆快照反查（仅快照开关也生效），管理员为此会扫描最近 ``ALL_MEMORIES_LIMIT`` 条记忆。
+    查不到记录时统一返回 ``found: false``，不区分“不存在”和“无权限”，避免泄露 request_id
+    是否存在。
     """
     scope = enforce_memory_scope(request, _auth)
     try:
@@ -837,6 +904,37 @@ def trace_debug_write(
             rows = session.scalars(stmt).all()
 
         if not rows:
+            if scope is not None:
+                response = get_memory_instance().get_all(
+                    filters={"user_id": scope},
+                    top_k=ALL_MEMORIES_LIMIT,
+                    show_expired=True,
+                )
+                candidates = response.get("results") if isinstance(response, dict) else None
+            else:
+                candidates = _list_all_memories(
+                    limit=ALL_MEMORIES_LIMIT, include_source=True
+                )["results"]
+
+            collected = _collect_trace_memories(candidates, request_id)
+            if collected["memories"]:
+                return JSONResponse(
+                    content={
+                        "request_id": request_id,
+                        "found": True,
+                        "user_id": collected["user_id"],
+                        "captured_at": collected["captured_at"],
+                        "source_messages": collected["source_messages"],
+                        "counts": {
+                            "llm_calls": 0,
+                            "memories": len(collected["memories"]),
+                        },
+                        "llm_calls": [],
+                        "memories": collected["memories"],
+                        "notes": DEBUG_TRACE_NOTES,
+                    }
+                )
+
             return JSONResponse(
                 content={
                     "request_id": request_id,
@@ -852,9 +950,12 @@ def trace_debug_write(
             )
 
         user_id = next((row.user_id for row in rows if row.user_id is not None), None)
-        memories: List[Dict[str, Any]] = []
-        source_messages: Optional[List[Dict[str, Any]]] = None
-        captured_at: Optional[str] = None
+        collected = {
+            "memories": [],
+            "source_messages": None,
+            "captured_at": None,
+            "user_id": None,
+        }
 
         if user_id is not None:
             response = get_memory_instance().get_all(
@@ -863,47 +964,11 @@ def trace_debug_write(
                 show_expired=True,
             )
             results = response.get("results") if isinstance(response, dict) else None
-            source_found = False
-            for item in results if isinstance(results, list) else []:
-                if not isinstance(item, dict):
-                    continue
-                metadata = item.get("metadata")
-                if not isinstance(metadata, dict):
-                    continue
-                debug_source = metadata.get(DEBUG_SOURCE_KEY)
-                if not isinstance(debug_source, dict):
-                    continue
-                if debug_source.get("request_id") != request_id:
-                    continue
+            collected = _collect_trace_memories(results, request_id)
 
-                memory_id = item.get("id")
-                event = None
-                if memory_id is not None:
-                    try:
-                        history = get_memory_instance().history(memory_id=memory_id)
-                        if isinstance(history, list) and history:
-                            last = history[-1]
-                            if isinstance(last, dict):
-                                event = last.get("event")
-                    except Exception:
-                        event = None
-
-                memories.append(
-                    {
-                        "id": memory_id,
-                        "memory": item.get("memory"),
-                        "categories": item.get("categories") or [],
-                        "hash": item.get("hash"),
-                        "created_at": item.get("created_at"),
-                        "updated_at": item.get("updated_at"),
-                        "event": event,
-                    }
-                )
-                if not source_found:
-                    messages = debug_source.get("messages")
-                    source_messages = messages if isinstance(messages, list) else None
-                    captured_at = debug_source.get("captured_at")
-                    source_found = True
+        memories = collected["memories"]
+        source_messages = collected["source_messages"]
+        captured_at = collected["captured_at"]
 
         llm_calls = [
             {

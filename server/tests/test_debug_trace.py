@@ -205,6 +205,131 @@ def test_non_admin_can_only_trace_own_scope(api, create_user, login, memory):
     assert [item["memory"] for item in body["memories"]] == ["自己的记忆"]
 
 
+def test_admin_falls_back_to_snapshot_without_llm_calls(api, admin_headers, memory):
+    snapshot = _snapshot("req-snap-only")
+    memory_id = memory.seed(
+        "用户居住在杭州",
+        user_id="u1",
+        categories=["个人信息"],
+        hash="hash-snap",
+        debug_source=snapshot,
+    )
+
+    response = api.get(
+        "/debug/trace", params={"request_id": "req-snap-only"}, headers=admin_headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == TRACE_KEYS
+    assert body["found"] is True
+    assert body["request_id"] == "req-snap-only"
+    assert body["user_id"] == "u1"
+    assert body["captured_at"] == snapshot["captured_at"]
+    assert body["source_messages"] == snapshot["messages"]
+    assert body["counts"] == {"llm_calls": 0, "memories": 1}
+    assert body["llm_calls"] == []
+    assert body["notes"] == EXPECTED_NOTES
+    assert [item["id"] for item in body["memories"]] == [memory_id]
+    assert body["memories"][0]["event"] == "ADD"
+    assert set(body["memories"][0]) == {
+        "id",
+        "memory",
+        "categories",
+        "hash",
+        "created_at",
+        "updated_at",
+        "event",
+    }
+    assert body["memories"][0]["categories"] == ["个人信息"]
+
+
+def test_admin_fallback_collects_all_memories_sharing_request_id(api, admin_headers, memory):
+    snapshot = _snapshot("req-snap-shared")
+    memory.seed("用户居住在杭州", user_id="u1", debug_source=snapshot)
+    memory.seed("用户喜欢深色界面", user_id="u1", debug_source=snapshot)
+
+    response = api.get(
+        "/debug/trace", params={"request_id": "req-snap-shared"}, headers=admin_headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["found"] is True
+    assert body["counts"] == {"llm_calls": 0, "memories": 2}
+    assert len(body["memories"]) == 2
+
+
+def test_non_admin_fallback_hides_other_scope_snapshot(
+    api, create_user, login, memory
+):
+    memory.seed(
+        "别人的记忆", user_id="other", debug_source=_snapshot("req-other-snap")
+    )
+    headers = _login_user(create_user, login, scope="u1")
+
+    response = api.get(
+        "/debug/trace", params={"request_id": "req-other-snap"}, headers=headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == TRACE_KEYS
+    assert body["found"] is False
+    assert body["memories"] == []
+
+
+def test_non_admin_fallback_finds_own_snapshot(api, create_user, login, memory):
+    memory.seed("自己的记忆", user_id="u1", debug_source=_snapshot("req-self-snap"))
+    headers = _login_user(create_user, login, scope="u1")
+
+    response = api.get(
+        "/debug/trace", params={"request_id": "req-self-snap"}, headers=headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["found"] is True
+    assert body["user_id"] == "u1"
+    assert body["counts"] == {"llm_calls": 0, "memories": 1}
+
+
+def test_admin_fallback_finds_expired_memory(api, admin_headers, memory):
+    snapshot = _snapshot("req-expired-snap")
+    memory_id = memory.seed(
+        "已过期的记忆",
+        user_id="u1",
+        debug_source=snapshot,
+        expiration_date="2020-01-01T00:00:00+00:00",
+    )
+
+    response = api.get(
+        "/debug/trace", params={"request_id": "req-expired-snap"}, headers=admin_headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["found"] is True
+    assert body["counts"] == {"llm_calls": 0, "memories": 1}
+    assert [item["id"] for item in body["memories"]] == [memory_id]
+
+
+def test_llm_calls_path_is_not_taken_over_by_fallback(api, admin_headers, memory):
+    memory.seed("用户居住在杭州", user_id="u1", debug_source=_snapshot("req-main"))
+    _insert_call("req-main", datetime(2026, 11, 19, 18, 3, 37, tzinfo=timezone.utc))
+
+    response = api.get(
+        "/debug/trace", params={"request_id": "req-main"}, headers=admin_headers
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["found"] is True
+    assert body["counts"]["llm_calls"] != 0
+    assert body["counts"] == {"llm_calls": 1, "memories": 1}
+    assert len(body["llm_calls"]) == 1
+
+
 def test_trace_without_memories(api, admin_headers):
     _insert_call(
         "req-deleted",

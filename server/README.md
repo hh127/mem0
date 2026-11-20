@@ -312,7 +312,8 @@ curl -X POST http://localhost:8888/memories \
 - `GET /debug/export` 把记忆 + `debug_source` + 同一 `request_id` 的 LLM 调用导出成一个 JSON，可按
   `user_id` / `agent_id` / `run_id` 过滤，`include_llm_calls=false` 可只导记忆；导出失败直接报错，不返回半截数据。
 - `GET /debug/trace?request_id=...` 追一次写入：原始对话 → LLM 调用 → 最终落库的记忆；查不到统一返回
-  `found: false`，不区分「不存在」与「无权限」，避免探测 request_id。
+  `found: false`，不区分「不存在」与「无权限」，避免探测 request_id；LLM 调用记录为空时（只开了原始消息快照）
+  会退回按记忆里的快照反查，管理员为此会扫描最近 1000 条记忆。
 
 `GET /memories` 与 `POST /search` 支持 `include_source=true` 读回快照；普通响应默认剥掉 `debug_source`，
 不会把原文快照带进日常业务。

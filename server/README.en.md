@@ -156,7 +156,12 @@ Endpoints:
 - `GET /debug/llm-calls` lists recent calls with `request_id` / `operation` / `limit` (1–200, default 20); non-admins see only records in their own scope, so they cannot read other people's conversations.
 - `POST /debug/llm-calls` flips the switch, `DELETE /debug/llm-calls` clears the records (both admin only).
 - `GET /debug/export` exports memories + `debug_source` + the LLM calls sharing a `request_id` as one JSON file. Filter by `user_id` / `agent_id` / `run_id`; `include_llm_calls=false` exports memories only. A failed export raises an error instead of returning partial data.
-- `GET /debug/trace?request_id=...` follows one write: source conversation → LLM calls → the memory that was finally stored. A miss always returns `found: false`, with no distinction between "does not exist" and "no permission", so request IDs cannot be probed.
+- `GET /debug/trace?request_id=...` follows one write: source conversation → LLM calls
+  → the memory that was finally stored. A miss always returns `found: false`, with no
+  distinction between "does not exist" and "no permission", so request IDs cannot be probed;
+  when there are no LLM-call records (only the snapshot switch was on) it falls back to
+  finding the write through the stored snapshots, which makes an admin scan the newest 1000
+  memories.
 
 `GET /memories` and `POST /search` accept `include_source=true` to read the snapshot back; ordinary
 responses strip `debug_source` by default, keeping source text out of day-to-day traffic.
