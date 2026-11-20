@@ -240,6 +240,8 @@ export function DebugPage() {
         </SwitchCard>
       </div>
 
+      <WritePairs onTrace={submitTrace} />
+
       <Card className="space-y-4 p-4">
         <div className="space-y-1">
           <p className="text-sm font-medium text-ink">导出调试数据</p>
@@ -308,8 +310,6 @@ export function DebugPage() {
 
         <p className="text-xs leading-5 text-ink-faint">{EXPORT_DESCRIPTION}</p>
       </Card>
-
-      <WritePairs onTrace={submitTrace} />
 
       <div id="write-trace">
         <WriteTrace requestId={traceRequestId} onSubmit={submitTrace} />

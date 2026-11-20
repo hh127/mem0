@@ -35,7 +35,7 @@ function WritePairItem({
   onTrace: (requestId: string) => void;
 }) {
   return (
-    <details className="group px-3 py-2">
+    <details open className="group px-3 py-2">
       <summary className="cursor-pointer select-none space-y-1 text-xs text-ink-soft marker:text-ink-faint">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex" onClick={(event) => event.stopPropagation()}>
@@ -75,7 +75,9 @@ function WritePairItem({
             输入消息（{write.message_count} 条）
           </p>
           {write.input_messages.length > 0 ? (
-            <MessagesBlock messages={write.input_messages} />
+            <div className="max-h-80 overflow-auto pr-1">
+              <MessagesBlock messages={write.input_messages} />
+            </div>
           ) : (
             <p className="text-xs text-ink-faint">未记录输入消息</p>
           )}
@@ -123,7 +125,7 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
   const queryClient = useQueryClient();
 
   const [userId, setUserId] = useState("");
-  const [limit, setLimit] = useState(50);
+  const [limit, setLimit] = useState(20);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
 
   const scope = user?.memory_scope ?? "";
@@ -189,7 +191,7 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
       <div className="space-y-1">
         <p className="text-sm font-medium text-ink">写入对照</p>
         <p className="text-xs leading-5 text-ink-faint">
-          按 request_id 把每次写入聚合成「输入消息 → 输出记忆」。只开快照、只开调用记录都能列出；两者都有时标记为「两者」。
+          按 request_id 把每次写入聚合成「输入消息 → 输出记忆」。只开快照、只开调用记录都能列出；两者都有时标记为「两者」。每条默认展开，点标题可收起。
         </p>
       </div>
 
