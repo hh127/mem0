@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, RefreshCw } from "lucide-react";
 import { useSession } from "@/lib/session";
@@ -16,6 +16,23 @@ import { MessagesBlock } from "./llm-call-list";
 import type { DebugWrite } from "./types";
 
 const LIMIT_OPTIONS = [20, 50, 100, 200];
+const COMPACT_STORAGE_KEY = "mem0.debug.writes.compact";
+
+function readCompactPreference(): boolean {
+  try {
+    return window.localStorage.getItem(COMPACT_STORAGE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function persistCompactPreference(compact: boolean) {
+  try {
+    window.localStorage.setItem(COMPACT_STORAGE_KEY, compact ? "1" : "0");
+  } catch {
+    return;
+  }
+}
 
 function SourceBadge({ source }: { source: DebugWrite["source"] }) {
   if (source === "snapshot") return <Badge tone="accent">快照</Badge>;
@@ -26,14 +43,22 @@ function SourceBadge({ source }: { source: DebugWrite["source"] }) {
 function WritePairItem({
   write,
   selected,
+  compact,
+  expanded,
   onToggle,
+  onToggleExpanded,
   onTrace,
 }: {
   write: DebugWrite;
   selected: boolean;
+  compact: boolean;
+  expanded: boolean;
   onToggle: () => void;
+  onToggleExpanded: () => void;
   onTrace: (requestId: string) => void;
 }) {
+  const collapsed = compact && !expanded;
+
   return (
     <details open className="group px-3 py-2">
       <summary className="cursor-pointer select-none space-y-1 text-xs text-ink-soft marker:text-ink-faint">
@@ -62,6 +87,20 @@ function WritePairItem({
           >
             查看时间线
           </Button>
+          {compact ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-expanded={expanded}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onToggleExpanded();
+              }}
+            >
+              {expanded ? "收起" : "展开全文"}
+            </Button>
+          ) : null}
         </div>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-ink-faint">
           <span>user_id：{write.user_id || "—"}</span>
@@ -75,9 +114,24 @@ function WritePairItem({
             输入消息（{write.message_count} 条）
           </p>
           {write.input_messages.length > 0 ? (
-            <div className="max-h-80 overflow-auto pr-1">
-              <MessagesBlock messages={write.input_messages} />
-            </div>
+            collapsed ? (
+              <div className="space-y-2">
+                {write.input_messages.map((message, index) => (
+                  <div key={index} className="space-y-1">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-ink-faint">
+                      {message.role || "unknown"}
+                    </p>
+                    <p className="line-clamp-6 whitespace-pre-wrap break-words rounded-lg border border-line bg-panel-2/60 p-3 font-mono text-xs leading-5 text-ink-soft">
+                      {message.content}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="max-h-80 overflow-auto pr-1">
+                <MessagesBlock messages={write.input_messages} />
+              </div>
+            )
           ) : (
             <p className="text-xs text-ink-faint">未记录输入消息</p>
           )}
@@ -94,7 +148,12 @@ function WritePairItem({
                   key={memory.id ?? `${memory.hash ?? "memory"}-${index}`}
                   className="space-y-1.5 rounded-lg border border-line bg-panel-2/40 p-3"
                 >
-                  <p className="whitespace-pre-wrap text-sm text-ink">
+                  <p
+                    className={cn(
+                      "whitespace-pre-wrap text-sm text-ink",
+                      collapsed && "line-clamp-3",
+                    )}
+                  >
                     {memory.memory || "—"}
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
@@ -127,6 +186,12 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
   const [userId, setUserId] = useState("");
   const [limit, setLimit] = useState(20);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [compact, setCompact] = useState<boolean>(readCompactPreference);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    persistCompactPreference(compact);
+  }, [compact]);
 
   const scope = user?.memory_scope ?? "";
   const effectiveUserId = isAdmin ? userId.trim() || undefined : undefined;
@@ -171,6 +236,15 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
     else setSelected(new Set(writes.map((write) => write.request_id)));
   };
 
+  const toggleExpanded = (requestId: string) => {
+    setExpandedIds((current) => {
+      const next = new Set(current);
+      if (next.has(requestId)) next.delete(requestId);
+      else next.add(requestId);
+      return next;
+    });
+  };
+
   const exportMutation = useMutation({
     mutationFn: (requestIds: string[]) =>
       exportDebugWrites({ request_ids: requestIds, include_llm_calls: true }),
@@ -191,7 +265,7 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
       <div className="space-y-1">
         <p className="text-sm font-medium text-ink">写入对照</p>
         <p className="text-xs leading-5 text-ink-faint">
-          按 request_id 把每次写入聚合成「输入消息 → 输出记忆」。只开快照、只开调用记录都能列出；两者都有时标记为「两者」。每条默认展开，点标题可收起。
+          按 request_id 把每次写入聚合成「输入消息 → 输出记忆」。只开快照、只开调用记录都能列出；两者都有时标记为「两者」。每条默认展开，点标题可收起；紧凑模式下长内容折叠为几行，可展开全文。
         </p>
       </div>
 
@@ -222,6 +296,24 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
             ))}
           </Select>
         </label>
+        <div className="flex items-center gap-1" role="group" aria-label="展示密度">
+          <Button
+            variant={compact ? "primary" : "secondary"}
+            size="sm"
+            aria-pressed={compact}
+            onClick={() => setCompact(true)}
+          >
+            紧凑
+          </Button>
+          <Button
+            variant={compact ? "secondary" : "primary"}
+            size="sm"
+            aria-pressed={!compact}
+            onClick={() => setCompact(false)}
+          >
+            标准
+          </Button>
+        </div>
         <span className="text-xs text-ink-faint">已选 {selected.size} 条</span>
         <Button
           variant="secondary"
@@ -278,7 +370,10 @@ export function WritePairs({ onTrace }: { onTrace: (requestId: string) => void }
               key={write.request_id}
               write={write}
               selected={selected.has(write.request_id)}
+              compact={compact}
+              expanded={expandedIds.has(write.request_id)}
               onToggle={() => toggleOne(write.request_id)}
+              onToggleExpanded={() => toggleExpanded(write.request_id)}
               onTrace={onTrace}
             />
           ))}
