@@ -103,3 +103,43 @@ export interface DebugTrace {
   memories: DebugTraceMemory[];
   notes?: string;
 }
+
+export type DebugWriteSource = "snapshot" | "llm_call" | "both";
+
+export interface DebugWrite {
+  request_id: string;
+  user_id: string | null;
+  captured_at: string | null;
+  source: DebugWriteSource;
+  message_count: number;
+  input_truncated: boolean;
+  input_messages: DebugMessage[];
+  llm_call_count: number;
+  memories: DebugTraceMemory[];
+}
+
+export interface DebugWritesParams {
+  user_id?: string;
+  limit: number;
+}
+
+export interface DebugWritesResponse {
+  enabled: { source_messages: boolean; llm_calls: boolean };
+  filters: { user_id: string | null; limit: number };
+  counts: { writes: number };
+  writes: DebugWrite[];
+  notes: string;
+}
+
+export interface DebugWriteExport extends DebugWrite {
+  llm_calls: DebugTraceCall[];
+}
+
+export interface DebugWritesExportBundle {
+  exported_at: string;
+  source: string;
+  notes: string;
+  filters: { request_ids: string[] };
+  counts: { writes: number; memories: number; llm_calls: number };
+  writes: DebugWriteExport[];
+}

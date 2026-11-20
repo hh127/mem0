@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildExportFilename, summarizeBundle } from "./export-file";
-import type { DebugExportBundle } from "./types";
+import {
+  buildExportFilename,
+  buildWritesExportFilename,
+  summarizeBundle,
+  summarizeWritesBundle,
+} from "./export-file";
+import type { DebugExportBundle, DebugWritesExportBundle } from "./types";
 
 describe("buildExportFilename", () => {
   it("优先使用 user_id，其次 agent_id，再次 run_id", () => {
@@ -77,5 +82,53 @@ describe("summarizeBundle", () => {
     expect(summary).toContain("条记忆");
     expect(summary).toContain("含原始快照");
     expect(summary).toContain("次模型调用");
+  });
+});
+
+describe("buildWritesExportFilename", () => {
+  it("生成带写入条数与时间戳的文件名", () => {
+    expect(
+      buildWritesExportFilename(3, new Date(2026, 10, 18, 9, 5, 3)),
+    ).toBe("mem0-debug-writes-3-20261118-090503.json");
+  });
+
+  it("条数为 0 时也生成合法文件名", () => {
+    expect(
+      buildWritesExportFilename(0, new Date(2026, 10, 18, 9, 5, 3)),
+    ).toBe("mem0-debug-writes-0-20261118-090503.json");
+  });
+
+  it("使用与 buildExportFilename 相同的本地时间格式", () => {
+    const now = new Date(2026, 0, 2, 3, 4, 5);
+    expect(buildWritesExportFilename(12, now)).toContain("20260102-030405");
+    expect(buildExportFilename({ user_id: "u1" }, now)).toContain(
+      "20260102-030405",
+    );
+  });
+});
+
+describe("summarizeWritesBundle", () => {
+  function bundle(counts: DebugWritesExportBundle["counts"]): DebugWritesExportBundle {
+    return {
+      exported_at: "2026-11-18T00:00:00+00:00",
+      source: "mem0-console",
+      notes: "notes",
+      filters: { request_ids: ["req-a"] },
+      counts,
+      writes: [],
+    };
+  }
+
+  it("输出写入数、记忆数与调用次数", () => {
+    const summary = summarizeWritesBundle(
+      bundle({ writes: 3, memories: 8, llm_calls: 6 }),
+    );
+    expect(summary).toBe("已导出 3 次写入 / 8 条记忆 / 6 次调用");
+  });
+
+  it("没有数据时输出 0", () => {
+    expect(
+      summarizeWritesBundle(bundle({ writes: 0, memories: 0, llm_calls: 0 })),
+    ).toBe("已导出 0 次写入 / 0 条记忆 / 0 次调用");
   });
 });

@@ -52,6 +52,9 @@ const DEBUG_EXPORT_NOTES =
 const DEBUG_TRACE_NOTES =
   "source_messages 是这次写入收到的原始对话；llm_calls 是同一 request_id 发生的全部模型调用（自动抽取时通常是「抽取」+「分类」两次）；memories 是最终落库的记忆。对照三者可以看出哪句话被抽成了哪条记忆、有没有遗漏或臆造。";
 
+const DEBUG_WRITES_NOTES =
+  "输入消息来自写入时的快照或该次调用的 prompt，输出记忆是这次写入最终落库的结果；只开其中一个调试开关也能列出写入，两者都有时 source 为 both。";
+
 function send(res, status, body, headers = {}) {
   const payload = body === undefined ? "" : JSON.stringify(body);
   res.writeHead(status, {
@@ -665,6 +668,126 @@ function classify(text) {
     }
   }
   return "个人信息";
+}
+
+function debugSourceOf(row) {
+  const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+  return metadata.debug_source && typeof metadata.debug_source === "object"
+    ? metadata.debug_source
+    : null;
+}
+
+function debugWriteMemoryEntry(row) {
+  const history = Array.isArray(row._history) ? row._history : [];
+  const last = history.length > 0 ? history[history.length - 1] : null;
+  return {
+    id: row.id ?? null,
+    memory: row.memory ?? null,
+    categories: row.categories ?? [],
+    hash: row.hash ?? null,
+    created_at: row.created_at ?? null,
+    updated_at: row.updated_at ?? null,
+    event: last ? last.event ?? null : null,
+  };
+}
+
+function debugTraceCallPayload(call) {
+  return {
+    created_at: call.created_at ?? null,
+    operation: call.operation ?? null,
+    model_name: call.model_name ?? null,
+    message_count: call.message_count ?? 0,
+    prompt_chars: call.prompt_chars ?? 0,
+    response_chars: call.response_chars ?? 0,
+    truncated: call.truncated === true,
+    messages: Array.isArray(call.messages) ? call.messages : [],
+    response: call.response ?? "",
+  };
+}
+
+/** 与后端 _build_debug_writes 一致：按 request_id 合并快照与调用记录。 */
+function buildDebugWrites(memories, callRows) {
+  const writes = new Map();
+
+  for (const row of memories) {
+    const snapshot = debugSourceOf(row);
+    if (!snapshot || typeof snapshot.request_id !== "string") continue;
+    const requestId = snapshot.request_id;
+    let write = writes.get(requestId);
+    if (!write) {
+      write = {
+        request_id: requestId,
+        user_id: row.user_id ?? null,
+        captured_at: snapshot.captured_at ?? null,
+        source: "snapshot",
+        input_messages: Array.isArray(snapshot.messages) ? snapshot.messages : [],
+        input_truncated: snapshot.truncated === true,
+        memories: [],
+      };
+      writes.set(requestId, write);
+    }
+    if (snapshot.truncated === true) write.input_truncated = true;
+    write.memories.push(debugWriteMemoryEntry(row));
+  }
+
+  const callsByRequest = new Map();
+  for (const call of callRows) {
+    if (typeof call.request_id !== "string") continue;
+    if (!callsByRequest.has(call.request_id)) callsByRequest.set(call.request_id, []);
+    callsByRequest.get(call.request_id).push(call);
+  }
+
+  for (const [requestId, rows] of callsByRequest) {
+    rows.sort((a, b) =>
+      String(a.created_at).localeCompare(String(b.created_at)),
+    );
+    let write = writes.get(requestId);
+    if (!write) {
+      const earliest = rows[0];
+      write = {
+        request_id: requestId,
+        user_id: earliest.user_id ?? null,
+        captured_at: earliest.created_at ?? null,
+        source: "llm_call",
+        input_messages: Array.isArray(earliest.messages) ? earliest.messages : [],
+        input_truncated: rows.some((row) => row.truncated === true),
+        memories: [],
+      };
+      writes.set(requestId, write);
+    } else {
+      write.source = "both";
+      if (rows.some((row) => row.truncated === true)) write.input_truncated = true;
+    }
+  }
+
+  return { writes, callsByRequest };
+}
+
+function debugWritePayload(write, calls, exportMode, includeLlmCalls) {
+  const payload = {
+    request_id: write.request_id,
+    user_id: write.user_id ?? null,
+    captured_at: write.captured_at ?? null,
+    source: write.source,
+    message_count: write.input_messages.length,
+    input_truncated: write.input_truncated === true,
+    input_messages: write.input_messages,
+    llm_call_count: calls.length,
+    memories: write.memories,
+  };
+  if (exportMode) {
+    payload.llm_calls = includeLlmCalls ? calls.map(debugTraceCallPayload) : [];
+  }
+  return payload;
+}
+
+function sortDebugWrites(writes) {
+  const dated = writes.filter((write) => write.captured_at != null);
+  const undated = writes.filter((write) => write.captured_at == null);
+  dated.sort((a, b) =>
+    String(b.captured_at).localeCompare(String(a.captured_at)),
+  );
+  return [...dated, ...undated];
 }
 
 function searchMemories(query, filters) {
@@ -1414,6 +1537,113 @@ const server = createServer(async (req, res) => {
       const deleted = DB.debugLlmCalls.length;
       DB.debugLlmCalls = [];
       return send(res, 200, { deleted });
+    }
+    if (pathname === "/debug/writes" && method === "GET") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      const scope = scopeOf(user);
+      let userId = url.searchParams.get("user_id") || null;
+      const limit = Math.min(
+        200,
+        Math.max(1, Number(url.searchParams.get("limit") || 50)),
+      );
+      if (scope) {
+        if (userId && userId !== scope) {
+          return bad(res, 403, "You can only access memories in your own scope.");
+        }
+        userId = scope;
+      }
+
+      const target = scope || userId;
+      const memories = target
+        ? DB.memories.filter((row) => row.user_id === target)
+        : DB.memories;
+      const window = Math.min(2000, Math.max(limit * 10, 200));
+      let callRows = DB.debugLlmCalls;
+      if (scope) callRows = callRows.filter((row) => row.user_id === scope);
+      else if (userId) callRows = callRows.filter((row) => row.user_id === userId);
+      callRows = callRows
+        .slice()
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .slice(0, window);
+
+      const grouped = buildDebugWrites(memories, callRows);
+      const writes = sortDebugWrites([...grouped.writes.values()])
+        .slice(0, limit)
+        .map((write) =>
+          debugWritePayload(
+            write,
+            grouped.callsByRequest.get(write.request_id) ?? [],
+            false,
+            false,
+          ),
+        );
+
+      return send(res, 200, {
+        enabled: {
+          source_messages: DB.debugSourceMessagesEnabled,
+          llm_calls: DB.debugLlmCallsEnabled,
+        },
+        filters: { user_id: userId, limit },
+        counts: { writes: writes.length },
+        writes,
+        notes: DEBUG_WRITES_NOTES,
+      });
+    }
+    if (pathname === "/debug/writes/export" && method === "POST") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      const scope = scopeOf(user);
+      const body = await readJson(req);
+      if (
+        !Array.isArray(body.request_ids) ||
+        body.request_ids.length < 1 ||
+        body.request_ids.length > 200
+      ) {
+        return bad(res, 422, "request_ids must contain between 1 and 200 items.");
+      }
+      const requestIds = [...new Set(body.request_ids.map(String))];
+      const includeLlmCalls = body.include_llm_calls !== false;
+
+      const memories = scope
+        ? DB.memories.filter((row) => row.user_id === scope)
+        : DB.memories;
+      const idSet = new Set(requestIds);
+      let callRows = DB.debugLlmCalls.filter((row) =>
+        idSet.has(row.request_id),
+      );
+      // 与 /debug/llm-calls 同一原则：非管理员不能读到他人的调用记录。
+      if (scope) callRows = callRows.filter((row) => row.user_id === scope);
+      callRows = callRows
+        .slice()
+        .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+
+      const grouped = buildDebugWrites(memories, callRows);
+      const writes = [];
+      let memoryCount = 0;
+      let llmCallCount = 0;
+      for (const requestId of requestIds) {
+        const write = grouped.writes.get(requestId);
+        if (!write) continue;
+        const calls = grouped.callsByRequest.get(requestId) ?? [];
+        const payload = debugWritePayload(write, calls, true, includeLlmCalls);
+        writes.push(payload);
+        memoryCount += payload.memories.length;
+        llmCallCount += payload.llm_calls.length;
+      }
+
+      return send(res, 200, {
+        exported_at: now(),
+        source: "mem0-console",
+        notes: DEBUG_WRITES_NOTES,
+        filters: { request_ids: requestIds },
+        counts: {
+          writes: writes.length,
+          memories: memoryCount,
+          llm_calls: llmCallCount,
+        },
+        writes,
+      });
     }
     if (pathname === "/debug/export" && method === "GET") {
       const user = requireAuth(req, res);

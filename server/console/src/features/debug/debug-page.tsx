@@ -20,6 +20,7 @@ import {
 } from "./debug-api";
 import { buildExportFilename, downloadJson, summarizeBundle } from "./export-file";
 import { LlmCallList } from "./llm-call-list";
+import { WritePairs } from "./write-pairs";
 import { WriteTrace } from "./write-trace";
 import type { DebugExportFilters } from "./types";
 
@@ -307,6 +308,8 @@ export function DebugPage() {
 
         <p className="text-xs leading-5 text-ink-faint">{EXPORT_DESCRIPTION}</p>
       </Card>
+
+      <WritePairs onTrace={submitTrace} />
 
       <div id="write-trace">
         <WriteTrace requestId={traceRequestId} onSubmit={submitTrace} />

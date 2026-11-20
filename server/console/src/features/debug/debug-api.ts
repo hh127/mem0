@@ -5,6 +5,9 @@ import type {
   DebugLlmCallsResponse,
   DebugSwitchState,
   DebugTrace,
+  DebugWritesExportBundle,
+  DebugWritesParams,
+  DebugWritesResponse,
 } from "./types";
 
 export const debugKeys = {
@@ -20,6 +23,8 @@ export const debugKeys = {
       params.limit ?? 20,
     ] as const,
   trace: (requestId: string) => ["debug", "trace", requestId] as const,
+  writes: (params: DebugWritesParams) =>
+    ["debug", "writes", params.user_id ?? "", params.limit] as const,
 };
 
 export function fetchSourceSwitch(signal?: AbortSignal): Promise<DebugSwitchState> {
@@ -62,4 +67,22 @@ export function fetchDebugExport(
 
 export function fetchDebugTrace(requestId: string, signal?: AbortSignal): Promise<DebugTrace> {
   return api.get<DebugTrace>("/debug/trace", { request_id: requestId }, signal);
+}
+
+export function fetchDebugWrites(
+  params: DebugWritesParams,
+  signal?: AbortSignal,
+): Promise<DebugWritesResponse> {
+  return api.get<DebugWritesResponse>(
+    "/debug/writes",
+    { user_id: params.user_id, limit: params.limit },
+    signal,
+  );
+}
+
+export function exportDebugWrites(body: {
+  request_ids: string[];
+  include_llm_calls: boolean;
+}): Promise<DebugWritesExportBundle> {
+  return api.post<DebugWritesExportBundle>("/debug/writes/export", body);
 }
