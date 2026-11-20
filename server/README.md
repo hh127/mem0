@@ -314,12 +314,17 @@ curl -X POST http://localhost:8888/memories \
 - `GET /debug/trace?request_id=...` 追一次写入：原始对话 → LLM 调用 → 最终落库的记忆；查不到统一返回
   `found: false`，不区分「不存在」与「无权限」，避免探测 request_id；LLM 调用记录为空时（只开了原始消息快照）
   会退回按记忆里的快照反查，管理员为此会扫描最近 1000 条记忆。
+- `GET /debug/writes` 按 `request_id` 汇总成「输入消息 → 输出记忆」对照列表，支持 `user_id`（仅管理员）
+  与 `limit`（1–200，默认 50）；只开快照或只开调用记录都能列出，两者都有时合并且 `source` 为 `both`。
+- `POST /debug/writes/export` 请求体 `{"request_ids": [...], "include_llm_calls": true}`，把勾选的写入
+  导出成一个 JSON（含每条写入的完整调用记录），最多 200 条。
 
 `GET /memories` 与 `POST /search` 支持 `include_source=true` 读回快照；普通响应默认剥掉 `debug_source`，
 不会把原文快照带进日常业务。
 
 控制台入口：侧边栏「调试」页（`/debug`）——两个开关、最近 LLM 调用列表、按 `request_id` 追踪，以及
-「导出 JSON」按钮（文件名 `mem0-debug-<scope>-<时间>.json`，导出后用 toast 显示条数摘要）。
+「导出 JSON」按钮（文件名 `mem0-debug-<scope>-<时间>.json`，导出后用 toast 显示条数摘要）。调试页的
+「写入对照」区块用 `/debug/writes` 与 `/debug/writes/export` 两个端点，勾选若干条写入后可批量导出。
 
 ```bash
 # 打开两个开关

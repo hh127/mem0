@@ -1004,6 +1004,315 @@ def trace_debug_write(
         raise upstream_error()
 
 
+WRITES_NOTES = (
+    "输入消息来自写入时的快照或该次调用的 prompt，输出记忆是这次写入最终落库的结果；"
+    "只开其中一个调试开关也能列出写入，两者都有时 source 为 both。"
+)
+
+
+class DebugWritesExportConfig(BaseModel):
+    request_ids: List[str] = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="Request IDs of the writes to export (at most 200).",
+    )
+    include_llm_calls: bool = Field(
+        True, description="Include the full LLM-call records of each write."
+    )
+
+
+def _debug_trace_call(row: DebugLlmCall) -> Dict[str, Any]:
+    """Build one LLM-call entry, matching the shape /debug/trace returns."""
+    return {
+        "created_at": _debug_iso_utc(row.created_at),
+        "operation": row.operation,
+        "model_name": row.model_name,
+        "message_count": row.message_count,
+        "prompt_chars": row.prompt_chars,
+        "response_chars": row.response_chars,
+        "truncated": row.truncated,
+        "messages": _debug_export_messages(row.messages_json),
+        "response": row.raw_response,
+    }
+
+
+def _debug_write_memories_entry(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Build one output-memory entry, matching the shape /debug/trace returns."""
+    memory_id = item.get("id")
+    event = None
+    if memory_id is not None:
+        try:
+            history = get_memory_instance().history(memory_id=memory_id)
+            if isinstance(history, list) and history:
+                last = history[-1]
+                if isinstance(last, dict):
+                    event = last.get("event")
+        except Exception:
+            event = None
+    return {
+        "id": memory_id,
+        "memory": item.get("memory"),
+        "categories": item.get("categories") or [],
+        "hash": item.get("hash"),
+        "created_at": item.get("created_at"),
+        "updated_at": item.get("updated_at"),
+        "event": event,
+    }
+
+
+def _debug_write_memories(
+    scope: Optional[str], user_id: Optional[str]
+) -> List[Dict[str, Any]]:
+    """Load the memory candidates a caller may see for the write listing."""
+    if scope is not None or user_id is not None:
+        target = scope if scope is not None else user_id
+        response = get_memory_instance().get_all(
+            filters={"user_id": target},
+            top_k=ALL_MEMORIES_LIMIT,
+            show_expired=True,
+        )
+        results = response.get("results") if isinstance(response, dict) else None
+        return results if isinstance(results, list) else []
+    return _list_all_memories(limit=ALL_MEMORIES_LIMIT, include_source=True)["results"]
+
+
+def _debug_write_call_window(limit: int) -> int:
+    # 聚合只需要近期的调用；限制扫描窗口，避免全表按 request_id 分组拖垮数据库。
+    return min(2000, max(limit * 10, 200))
+
+
+def _build_debug_writes(
+    memories: Any, call_rows: Any
+) -> Dict[str, Dict[str, Any]]:
+    """Merge snapshots and LLM calls into writes keyed by ``request_id``.
+
+    Shared by ``GET /debug/writes`` and ``POST /debug/writes/export`` so both endpoints
+    agree on ``source``, input messages, ``captured_at`` and the output memories.
+    Returns the write map plus the call rows grouped by ``request_id`` (ascending).
+    """
+    writes: Dict[str, Dict[str, Any]] = {}
+
+    for item in memories if isinstance(memories, list) else []:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        snapshot = metadata.get(DEBUG_SOURCE_KEY)
+        if not isinstance(snapshot, dict):
+            continue
+        request_id = snapshot.get("request_id")
+        if not isinstance(request_id, str):
+            continue
+        write = writes.get(request_id)
+        if write is None:
+            messages = snapshot.get("messages")
+            write = {
+                "request_id": request_id,
+                "user_id": item.get("user_id"),
+                "captured_at": snapshot.get("captured_at"),
+                "source": "snapshot",
+                "input_messages": messages if isinstance(messages, list) else [],
+                "input_truncated": bool(snapshot.get("truncated")),
+                "memories": [],
+            }
+            writes[request_id] = write
+        if snapshot.get("truncated"):
+            write["input_truncated"] = True
+        write["memories"].append(_debug_write_memories_entry(item))
+
+    calls_by_request: Dict[str, List[DebugLlmCall]] = {}
+    for row in call_rows if isinstance(call_rows, list) else []:
+        if isinstance(row.request_id, str):
+            calls_by_request.setdefault(row.request_id, []).append(row)
+
+    for request_id, rows in calls_by_request.items():
+        rows.sort(key=lambda row: _debug_iso_utc(row.created_at) or "")
+        write = writes.get(request_id)
+        if write is None:
+            earliest = rows[0]
+            messages = _debug_export_messages(earliest.messages_json)
+            write = {
+                "request_id": request_id,
+                "user_id": earliest.user_id,
+                "captured_at": _debug_iso_utc(earliest.created_at),
+                "source": "llm_call",
+                "input_messages": messages if isinstance(messages, list) else [],
+                "input_truncated": any(bool(row.truncated) for row in rows),
+                "memories": [],
+            }
+            writes[request_id] = write
+        else:
+            write["source"] = "both"
+            if any(bool(row.truncated) for row in rows):
+                write["input_truncated"] = True
+
+    return {"writes": writes, "calls_by_request": calls_by_request}
+
+
+def _debug_write_payload(
+    write: Dict[str, Any],
+    calls: List[DebugLlmCall],
+    *,
+    export: bool = False,
+    include_llm_calls: bool = False,
+) -> Dict[str, Any]:
+    """Serialize one write; the export shape always carries ``llm_calls``."""
+    payload = {
+        "request_id": write["request_id"],
+        "user_id": write["user_id"],
+        "captured_at": write["captured_at"],
+        "source": write["source"],
+        "message_count": len(write["input_messages"]),
+        "input_truncated": write["input_truncated"],
+        "input_messages": write["input_messages"],
+        "llm_call_count": len(calls),
+        "memories": write["memories"],
+    }
+    if export:
+        payload["llm_calls"] = (
+            [_debug_trace_call(row) for row in calls] if include_llm_calls else []
+        )
+    return payload
+
+
+def _sort_debug_writes(writes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sort writes by ``captured_at`` descending, with ``None`` last."""
+    dated = [write for write in writes if write.get("captured_at") is not None]
+    undated = [write for write in writes if write.get("captured_at") is None]
+    dated.sort(key=lambda write: write["captured_at"], reverse=True)
+    return dated + undated
+
+
+@app.get("/debug/writes", summary="List writes as input messages → output memories")
+def list_debug_writes(
+    request: Request,
+    user_id: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+    _auth=Depends(verify_auth),
+):
+    """把每次写入聚合成「输入消息 → 输出记忆」的对照列表（调试用）。
+
+    数据来自记忆 metadata 的 debug_source 快照与 debug_llm_calls 调用记录；只有其一
+    也能列出，两者都有时 source 为 both。非管理员只能看到自己 scope 的写入。
+    """
+    scope = enforce_memory_scope(request, _auth)
+    if scope is not None:
+        if user_id is not None and user_id != scope:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only access memories in your own scope.",
+            )
+        user_id = scope
+
+    try:
+        memories = _debug_write_memories(scope, user_id)
+
+        stmt = select(DebugLlmCall)
+        if scope is not None:
+            stmt = stmt.where(DebugLlmCall.user_id == scope)
+        elif user_id is not None:
+            stmt = stmt.where(DebugLlmCall.user_id == user_id)
+        stmt = stmt.order_by(DebugLlmCall.created_at.desc()).limit(
+            _debug_write_call_window(limit)
+        )
+        with SessionLocal() as session:
+            call_rows = session.scalars(stmt).all()
+
+        grouped = _build_debug_writes(memories, call_rows)
+        ordered = _sort_debug_writes(list(grouped["writes"].values()))[:limit]
+        writes = [
+            _debug_write_payload(
+                write, grouped["calls_by_request"].get(write["request_id"], [])
+            )
+            for write in ordered
+        ]
+
+        return JSONResponse(
+            content={
+                "enabled": {
+                    "source_messages": get_debug_source_messages_enabled(),
+                    "llm_calls": get_debug_llm_calls_enabled(),
+                },
+                "filters": {"user_id": user_id, "limit": limit},
+                "counts": {"writes": len(writes)},
+                "writes": writes,
+                "notes": WRITES_NOTES,
+            }
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logging.exception("debug writes failed")
+        raise upstream_error()
+
+
+@app.post("/debug/writes/export", summary="Export selected writes as one JSON")
+def export_debug_writes(
+    body: DebugWritesExportConfig,
+    request: Request,
+    _auth=Depends(verify_auth),
+):
+    """把勾选的写入导出成一个 JSON，附带每条写入的完整 LLM 调用记录（调试用）。
+
+    非管理员只在结果里出现自己 scope 的内容；越权的 request_id 直接忽略，不报错、
+    不泄露其是否存在。导出失败会明确报错，不返回半截数据。
+    """
+    scope = enforce_memory_scope(request, _auth)
+    request_ids = list(dict.fromkeys(body.request_ids))
+
+    try:
+        memories = _debug_write_memories(scope, None)
+
+        stmt = select(DebugLlmCall).where(DebugLlmCall.request_id.in_(request_ids))
+        if scope is not None:
+            # 与 list_debug_llm_calls 同一原则：非管理员不能读到他人的调用记录。
+            stmt = stmt.where(DebugLlmCall.user_id == scope)
+        stmt = stmt.order_by(DebugLlmCall.created_at.asc())
+        with SessionLocal() as session:
+            call_rows = session.scalars(stmt).all()
+
+        grouped = _build_debug_writes(memories, call_rows)
+        writes: List[Dict[str, Any]] = []
+        memory_count = 0
+        llm_call_count = 0
+        for request_id in request_ids:
+            write = grouped["writes"].get(request_id)
+            if write is None:
+                continue
+            calls = grouped["calls_by_request"].get(request_id, [])
+            payload = _debug_write_payload(
+                write,
+                calls,
+                export=True,
+                include_llm_calls=body.include_llm_calls,
+            )
+            writes.append(payload)
+            memory_count += len(payload["memories"])
+            llm_call_count += len(payload.get("llm_calls", []))
+
+        return JSONResponse(
+            content={
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+                "source": "mem0-console",
+                "notes": WRITES_NOTES,
+                "filters": {"request_ids": request_ids},
+                "counts": {
+                    "writes": len(writes),
+                    "memories": memory_count,
+                    "llm_calls": llm_call_count,
+                },
+                "writes": writes,
+            }
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logging.exception("debug writes export failed")
+        raise upstream_error()
+
+
 @app.post("/debug/llm-calls", summary="Enable or disable the LLM-call debug capture")
 def set_debug_llm_calls(body: DebugLlmCallsConfig, _auth=Depends(require_admin)):
     """打开或关闭 LLM 调用调试记录（管理员）。

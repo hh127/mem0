@@ -348,13 +348,22 @@ Endpoints:
   when there are no LLM-call records (only the snapshot switch was on) it falls back to
   finding the write through the stored snapshots, which makes an admin scan the newest 1000
   memories.
+- `GET /debug/writes` groups writes by `request_id` into an input messages → output memories
+  list. Supports `user_id` (admin only) and `limit` (1–200, default 50); snapshots alone or
+  LLM-call records alone are enough to list a write, and when both exist they are merged with
+  `source` set to `both`.
+- `POST /debug/writes/export` takes `{"request_ids": [...], "include_llm_calls": true}` and
+  exports the selected writes as one JSON file (including each write's full LLM-call records),
+  200 at most.
 
 `GET /memories` and `POST /search` accept `include_source=true` to read the snapshot back; ordinary
 responses strip `debug_source` by default, keeping source text out of day-to-day traffic.
 
 Console entry: the **Debug** page in the sidebar (`/debug`) — both switches, a list of recent LLM
 calls, tracing by `request_id`, and an **Export JSON** button (file name
-`mem0-debug-<scope>-<time>.json`; a toast shows the record count afterwards).
+`mem0-debug-<scope>-<time>.json`; a toast shows the record count afterwards). The page's
+**Writes** section uses `/debug/writes` and `/debug/writes/export`, so several writes can be
+selected and exported in one batch.
 
 ```bash
 # Turn both switches on
